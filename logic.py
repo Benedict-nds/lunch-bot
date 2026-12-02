@@ -17,7 +17,7 @@ def today():
 
 
 # order window: orders close WINDOW_MIN minutes after HR sends the menu to staff 
-WINDOW_MIN = int(os.getenv("ORDER_WINDOW_MIN", "45"))
+WINDOW_MIN = int(os.getenv("ORDER_WINDOW_MIN", "30"))
 REMINDER_BEFORE_MIN = int(os.getenv("REMINDER_BEFORE_MIN", "15"))  # one reminder this long before closing
 POPULAR_MIN_ORDERS = int(os.getenv("POPULAR_MIN_ORDERS", "3"))
 POPULAR_TOP = 3
