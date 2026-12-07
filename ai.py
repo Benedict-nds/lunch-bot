@@ -137,6 +137,19 @@ Rules:
   item_id null and write custom as a short plain description built ONLY from base
   foods, options and included components that appear on today's menu, like
   "Fried rice + omelette + sausage".
+- SWAPS: a component listed anywhere on today's menu can replace a component of the
+  selected dish, even if both dishes have empty options. Read the dish names as well
+  as includes and options when checking which components are available. Keep the other
+  parts of the selected dish, remove the replaced component, and return the result
+  as a custom line with item_id null and choices {}. If the replacement is already a
+  listed choice for the selected dish, use the normal item_id and choices instead.
+- For example, if option 4 is "Boiled yam + egg stew + fried fish" and option 2
+  includes grilled chicken, "4 but swap fried fish for grilled chicken" means
+  {"item_id":null,"choices":{},"custom":"Boiled yam + egg stew + grilled chicken"}.
+  If the current order contains only option 4, "grilled chicken instead" means the
+  same swap. If asked for "the protein from option 2", use the protein named in that
+  dish when it is unambiguous. A number identifying the source of a component does
+  not mean the staff member wants a second meal.
 - Anything they ask for that is not on today's menu at all goes in not_on_menu
   (list of strings). Do not invent it into a line.
 - notes: extras like "no pepper" or "extra sauce"; else "".
