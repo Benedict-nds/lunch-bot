@@ -15,11 +15,12 @@ FIELDS = {
     "save_menu": {"menu_text": str, "date_hint": str},
     "set_close": {"day": str, "minutes": int, "time": str, "cutoff_day": str},
     "send_menu": {"day": str},
-    "send_one": {"day": str, "recipient": str},
+    "send_one": {"day": str, "recipient": str, "menu_text": str},
     "send_one_info": {},
     "stop_sending": {"day": str},
     "chat": {"reply": str},
     "close_now": {"day": str},
+    "closing_time": {"day": str},
     "extend": {"day": str, "minutes": int},
     "summary": {"day": str},
     "add_staff": {"name": str, "phone": str},
@@ -41,8 +42,7 @@ REQUIRED = {
 
 SINGLE_SEND_HELP = "Yes. Tell me who should get the lunch menu. A name on the staff list or one WhatsApp number works."
 
-HELP = ("Try Menu: followed by the dishes, Send, Summary, Extend 15, "
-        "Staff, Add Ama 0241234567, or Remove Ama.")
+HELP = "I couldn’t understand that lunch request. Could you say what you’d like me to do?"
 
 
 def asks_for_staff_list(text):
@@ -148,6 +148,25 @@ def interpret(phone, text):
                 redact(json.dumps(result, ensure_ascii=False, default=str)), valid))
 
 
+def cutoff_answer(text):
+    duration = re.fullmatch(
+        r"(?:in\s+|give them\s+)?(?:(\d{1,9})|(an?|one))\s*(minutes?|mins?|hours?|hrs?)[.!]?",
+        text.strip(), re.I,
+    )
+    if duration:
+        count = int(duration[1]) if duration[1] else 1
+        return {"minutes": count * (60 if duration[3].lower().startswith("h") else 1)}
+    clock = re.fullmatch(r"(?:at\s+)?(\d{1,2}):(\d{2})\s*(am|pm)?[.!]?", text.strip(), re.I)
+    if clock:
+        hour = int(clock[1])
+        if clock[3] and 1 <= hour <= 12:
+            hour = hour % 12 + (12 if clock[3].lower() == "pm" else 0)
+        elif clock[3]:
+            return None
+        return {"time": f"{hour:02}:{clock[2]}"}
+    return None
+
+
 def target_day(phone, hint=None):
     if hint:
         return logic.resolve_lunch_date(hint, logic._now(), allow_past=True)
@@ -172,7 +191,8 @@ def _menu_version(day):
 def cutoff_confirmation(phone, day, cutoff=None):
     close = logic.get_close(day)
     if cutoff is None and logic.orders_closed(day):
-        return f"Orders for {logic.format_day(day)} already closed {logic.format_cutoff(close)}."
+        return (f"Orders for {logic.format_day(day)} already closed {logic.format_cutoff(close)}."
+                if close is not None else f"Orders for {logic.format_day(day)} are closed.")
     set_state(phone, {
         "day": day, "confirm": "cutoff", "current_close": close,
         "cutoff": cutoff, "menu_version": _menu_version(day),
@@ -186,11 +206,11 @@ def set_cutoff(phone, day, minutes=None, time=None, cutoff_day=None):
     try:
         if minutes is not None:
             target = now + timedelta(minutes=minutes)
-            if not db.get_flag(f"broadcast_done:{day}"):
+            if not db.get_flag(f"broadcast_done:{day}") and not db.get_flag(f"targeted_sent:{day}"):
                 db.set_flag(f"close_minutes:{day}", str(minutes))
                 db.set_flag(f"close_at:{day}", "")
                 db.set_flag(f"summary_sent:{day}", "")
-                set_state(phone, {"day": day})
+                set_state(phone, {**state(phone), "day": day, "awaiting": None})
                 return f"Orders for {logic.format_day(day)} will close {minutes} minutes after Send."
         else:
             if not re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", time):
@@ -215,7 +235,7 @@ def set_cutoff(phone, day, minutes=None, time=None, cutoff_day=None):
     if current and logic._ts() < current and cutoff < current:
         return cutoff_confirmation(phone, day, cutoff)
     logic.update_cutoff(day, cutoff)
-    set_state(phone, {"day": day})
+    set_state(phone, {**state(phone), "day": day, "awaiting": None})
     return f"Orders for {logic.format_day(day)} close {logic.format_cutoff(cutoff)}."
 
 

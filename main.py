@@ -128,17 +128,24 @@ async def send_menu_to_one(day, recipient):
     status = getattr(result, "status_code", None)
     if isinstance(status, int) and not 200 <= status < 300:
         return "WhatsApp didn't accept the menu message. Please try again."
-    return (f"I sent the menu prompt for {logic.format_day(day)} to {name or phone} only. "
-            "The staff-wide send and its cutoff are unchanged.")
+    await run_in_threadpool(db.set_flag, f"targeted_sent:{day}", "1")
+    cutoff = await run_in_threadpool(logic.get_close, day)
+    minutes = await run_in_threadpool(db.get_flag, f"close_minutes:{day}")
+    if cutoff is None and minutes:
+        cutoff = logic._ts() + int(minutes) * 60
+        await run_in_threadpool(logic.update_cutoff, day, cutoff)
+    note = f" Orders close {logic.format_cutoff(cutoff)}." if cutoff is not None else " No cutoff has been set."
+    return f"I sent the menu prompt for {logic.format_day(day)} to {name or phone} only." + note
 
 
 async def pause_menu_sends(phone, day=None):
     days = [day] if day else await run_in_threadpool(logic.open_days)
     pending = await run_in_threadpool(hr.state, phone)
-    if pending.get("awaiting_recipient") or pending.get("request", [None])[0] in {"send_one", "send_menu"}:
+    if pending.get("recipient") or pending.get("awaiting_recipient") or pending.get("request", [None])[0] in {"send_one", "send_menu"}:
         pending.pop("request", None)
         pending.pop("asked_at", None)
         pending.pop("awaiting_recipient", None)
+        pending.pop("recipient", None)
         await run_in_threadpool(hr.set_state, phone, pending)
     for value in days:
         await run_in_threadpool(db.set_flag, f"broadcast_paused:{value}", "1")
@@ -175,6 +182,10 @@ async def handle_hr(text: str, phone: str = ""):
         if CONVERSATIONAL:
             await run_in_threadpool(hr.remember, phone, text, greeting)
         return greeting
+    body, _ = logic.split_day(text)
+    words = re.sub(r"[^\w ]", "", body.casefold())
+    if words in {re.sub(r"[^\w ]", "", phrase) for phrase in staff.QUESTIONS["closing_time"]}:
+        return await run_in_threadpool(staff.handle_reply, phone, "", text)
     if hr.asks_for_staff_list(text):
         reply = await run_in_threadpool(logic.staff_command, "Staff")
         if CONVERSATIONAL:
@@ -192,6 +203,10 @@ async def handle_hr(text: str, phone: str = ""):
 
 
 async def _send_hr_menu(day, phone, conversational):
+    if conversational:
+        pending = await run_in_threadpool(hr.state, phone)
+        if pending.get("day") == day and pending.get("recipient"):
+            return await send_menu_to_one(day, pending["recipient"])
     reply = await broadcast_menu_prompt(day)
     if conversational and await run_in_threadpool(db.get_flag, f"broadcast_done:{day}"):
         pending = await run_in_threadpool(hr.state, phone)
@@ -202,10 +217,17 @@ async def _send_hr_menu(day, phone, conversational):
 
 async def _handle_hr_command(text, phone, conversational=False):
     text = text.strip()
-    command = await run_in_threadpool(logic.hr_day_command, text)
+    shortcut = re.sub(r"^(?:send|show)(?: me)? (?:the )?summary\b", "summary", text, flags=re.I)
+    command = await run_in_threadpool(logic.hr_day_command, shortcut)
     if command:
         action, hint = command.groups()
         day = await run_in_threadpool(logic.latest_menu_day)
+        if conversational and action.lower() == "send" and not hint:
+            pending = await run_in_threadpool(hr.state, phone)
+            if pending.get("recipient"):
+                day = pending.get("day")
+            elif "recipient" in pending and pending.get("awaiting") == "cutoff":
+                day = pending.get("day") or day
         if hint:
             day = logic.resolve_lunch_date(hint, logic._now(), allow_past=True)
             if not day:
@@ -245,6 +267,10 @@ def _restricted_audience(text):
 
 async def _handle_conversational_hr(text, phone):
     lower = text.lower()
+    composite = re.fullmatch(
+        r"(?:send|forward) (?:this |the )?menu to ([^.!:\n]+?)(?: only)?[.!]\s*menu:\s*(.+)",
+        text, re.I | re.S,
+    )
     if _broadcast_stop(text):
         _, hint = logic.split_day(text)
         day = await run_in_threadpool(hr.target_day, phone, hint) if hint else None
@@ -262,6 +288,8 @@ async def _handle_conversational_hr(text, phone):
     if await run_in_threadpool(hr.waiting_for_confirmation, phone):
         return "Please reply Yes or No to confirm the pending change first."
 
+    if composite:
+        return await run_in_threadpool(logic.save_hr_menu, phone, composite[2], None, True, composite[1])
     known = await _handle_hr_command(text, phone, conversational=True)
     if known is not None:
         return known
@@ -269,13 +297,17 @@ async def _handle_conversational_hr(text, phone):
     recipient_reply = (
         pending.get("awaiting_recipient") is not None
         and logic.seconds_since(pending["awaiting_recipient"]) < 86400
-        and re.fullmatch(r"\+?\d[\d ().-]{8,}", text)
+        and (re.fullmatch(r"\+?\d[\d ().-]{8,}", text)
+             or await run_in_threadpool(db.find_staff, text))
     )
     if not recipient_reply and await run_in_threadpool(logic.is_simple_staff_reply, phone, text):
         return None
 
     date_reply = logic.date_answer(text)
-    if recipient_reply:
+    cutoff_reply = hr.cutoff_answer(text) if pending.get("awaiting") == "cutoff" else None
+    if cutoff_reply:
+        action, args = "set_close", {"day": pending["day"], **cutoff_reply}
+    elif recipient_reply:
         action, args = "send_one", {"recipient": text}
     elif date_reply and pending.get("request") and logic.seconds_since(pending["asked_at"]) < 86400:
         action, args = pending["request"]
@@ -303,6 +335,10 @@ async def _handle_conversational_hr(text, phone):
         return hr.redact(args["question"])
     if action == "other":
         return "I can help with lunch menus, orders, closing times, and staff."
+    if action == "send_one" and args.get("menu_text"):
+        return await run_in_threadpool(
+            logic.save_hr_menu, phone, args["menu_text"], args.get("day"), True, args["recipient"]
+        )
     if action == "save_menu":
         return await run_in_threadpool(
             logic.save_hr_menu, phone, args.get("menu_text"), args.get("date_hint"), True
@@ -328,7 +364,13 @@ async def _handle_conversational_hr(text, phone):
         return f"Which lunch date did you mean? {options}."
     if not await run_in_threadpool(db.get_menu, day):
         return f"No menu is saved for {logic.format_day(day)}. Please send the dishes first."
-    await run_in_threadpool(hr.set_state, phone, {"day": day})
+    followup = {"day": day}
+    if pending.get("day") == day and pending.get("recipient"):
+        followup["recipient"] = pending["recipient"]
+    if action != "closing_time":
+        await run_in_threadpool(hr.set_state, phone, followup)
+    if action == "closing_time":
+        return await run_in_threadpool(staff.answer, phone, day, "closing_time")
     if action == "send_one":
         return await send_menu_to_one(day, args["recipient"])
     if action == "send_menu":

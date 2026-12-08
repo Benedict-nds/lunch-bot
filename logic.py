@@ -239,11 +239,12 @@ def set_menu(raw_text, day=None, replace=False):
     return day
 
 
-def save_hr_menu(phone, raw, hint, conversational=False):
+def save_hr_menu(phone, raw, hint, conversational=False, recipient=None):
     key = f"hr_menu:{phone}"
     state = json.loads(db.get_flag(key) or "{}")
     if not raw:
         raw = state.get("raw")
+        recipient = recipient or state.get("recipient")
     if raw:
         raw = _copied_menu_dishes(raw)
     if not raw or not ai.dish_lines(raw):
@@ -252,26 +253,29 @@ def save_hr_menu(phone, raw, hint, conversational=False):
         _clear_replacement(phone, state["replace"])
     day = resolve_lunch_date(hint, _now())
     if day:
-        return _save_hr_menu(phone, raw, day, conversational=conversational)
-    db.set_flag(key, json.dumps({"raw": raw}))
+        return _save_hr_menu(phone, raw, day, conversational=conversational, recipient=recipient)
+    db.set_flag(key, json.dumps({"raw": raw, "recipient": recipient}))
     return ("Which day is this menu for? Use today, tomorrow, a weekday, or a date."
             if not hint else "That date is past or invalid. Which day is this menu for?")
 
 
-def _save_hr_menu(phone, raw, day, replace=False, conversational=False):
+def _save_hr_menu(phone, raw, day, replace=False, conversational=False, recipient=None):
     try:
         set_menu(raw, day, replace=replace)
     except MenuHasOrders as exc:
-        db.set_flag(f"confirm_replace:{day}", json.dumps({"phone": phone, "raw": raw}))
+        db.set_flag(f"confirm_replace:{day}", json.dumps({"phone": phone, "raw": raw, "recipient": recipient}))
         db.set_flag(f"hr_menu:{phone}", json.dumps({"replace": day}))
         count = exc.args[0]
         return (f"This will replace the menu for {format_day(day)} and clear "
                 f"{count} {'order' if count == 1 else 'orders'}. Reply Yes to continue or No to cancel.")
     db.set_flag(f"hr_menu:{phone}", "")
     count = len(db.get_menu(day)["items"])
-    saved = f"Menu saved for {format_day(day)} ({count} dishes)."
+    saved = f"Menu saved for {format_day(day)} ({count} {'dish' if count == 1 else 'dishes'})."
     if conversational:
-        db.set_flag(f"hr_state:{phone}", json.dumps({"day": day, "awaiting": "cutoff"}))
+        db.set_flag(f"hr_state:{phone}", json.dumps({"day": day, "awaiting": "cutoff", "recipient": recipient}))
+        if recipient:
+            return (f"{saved} When should orders close? "
+                    f"Say Send to send it just to {recipient} without setting a cutoff.")
         return (f"{saved} When should orders close? Try 45 minutes, 1 hour, or at 10:45. "
                 f"Reply Send to use {WINDOW_MIN} minutes.")
     return f"{saved} Reply Send to message staff and start the {WINDOW_MIN}-minute order window."
@@ -311,7 +315,8 @@ def handle_hr_menu(phone, text, conversational=False):
             return "Menu setup cancelled."
         day = resolve_lunch_date(date_answer(text), _now())
         if day:
-            return _save_hr_menu(phone, state["raw"], day, conversational=conversational)
+            return _save_hr_menu(phone, state["raw"], day, conversational=conversational,
+                                 recipient=state.get("recipient"))
         if not conversational:
             return "Which day is this menu for? Use today, tomorrow, a weekday, or a future date."
     if "replace" in state:
@@ -330,7 +335,8 @@ def handle_hr_menu(phone, text, conversational=False):
                 _clear_replacement(phone, day)
                 db.set_flag(key, "")
                 return "That lunch date has passed. Please send the menu with a new date."
-            return _save_hr_menu(phone, pending["raw"], day, replace=True, conversational=conversational)
+            return _save_hr_menu(phone, pending["raw"], day, replace=True, conversational=conversational,
+                                 recipient=pending.get("recipient"))
     return None
 
 

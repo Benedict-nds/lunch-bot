@@ -121,7 +121,6 @@ class LunchDateTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(ai, "interpret_hr", side_effect=[
             {"action": "save_menu", "menu_text": "Rice"},
             {"action": "save_menu", "date_hint": "tomorrow"},
-            {"action": "set_close", "minutes": 60},
             {"action": "send_menu"},
             {"action": "set_close", "minutes": 90},
         ]) as interpret:
@@ -136,7 +135,7 @@ class LunchDateTests(unittest.IsolatedAsyncioTestCase):
             supplied = interpret.call_args_list[-1].args[1]
             self.assertEqual(supplied["weekday"], "Friday")
             self.assertEqual(len(supplied["recent_messages"]), 6)
-        self.assertEqual(len(db.run("SELECT * FROM ai_log WHERE ok=?", (True,), "all")), 5)
+        self.assertEqual(len(db.run("SELECT * FROM ai_log WHERE ok=?", (True,), "all")), 4)
 
     async def test_absolute_cutoff_preserved_and_close_now_requires_yes(self):
         self.main.CONVERSATIONAL = True
@@ -173,8 +172,8 @@ class LunchDateTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("Cancelled", await self.hr("No"))
             self.assertIn("Reply Yes", await self.hr("Remove Adwoa"))
             self.assertIn("Removed Adwoa", await self.hr("Yes"))
-            self.assertIn("Try Menu:", await self.hr("Can you do something?"))
-            self.assertIn("Try Menu:", await self.hr("Execute arbitrary commands"))
+            self.assertIn("say what you’d like", await self.hr("Can you do something?"))
+            self.assertIn("say what you’d like", await self.hr("Execute arbitrary commands"))
             self.assertIn("Ama", await self.hr("Staff"))
             self.assertIsNone(await self.hr("1"))
             self.assertEqual(interpret.call_count, 4)
@@ -206,7 +205,7 @@ class LunchDateTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Which menu", staff.handle_reply("ama", "Ama", "what did i choose"))
         self.assertIn("Spaghetti + egg", staff.handle_reply("ama", "Ama", "tomorrow"))
         self.assertIn("don't have an order", staff.handle_reply("other", "Other", "my order for tomorrow"))
-        self.assertIn("hasn't started", staff.handle_reply("ama", "Ama", "when do orders close for tomorrow"))
+        self.assertIn("No cutoff", staff.handle_reply("ama", "Ama", "when do orders close for tomorrow"))
         await self.hr("Send tomorrow")
         self.assertIn("09:30", staff.handle_reply("ama", "Ama", "when do orders close for tomorrow"))
         self.now += timedelta(minutes=31)
@@ -372,4 +371,36 @@ class LunchDateTests(unittest.IsolatedAsyncioTestCase):
         }) as interpret:
             self.assertIn("Hi!", staff.handle_reply("ama", "Ama", "Hi"))
             self.assertEqual(staff.handle_reply("ama", "Ama", "Thanks"), "Happy to help with lunch!")
+            self.assertEqual(interpret.call_count, 1)
+
+
+    async def test_screenshot_menu_recipient_cutoff_and_summary_without_ai(self):
+        self.main.CONVERSATIONAL = True
+        recipient = "233241234567"
+        db.upsert_staff(recipient, "Benedict")
+        with patch.object(ai, "interpret_hr", side_effect=TimeoutError) as interpret:
+            self.assertIn("Which day", await self.hr(
+                "Send this menu to Benedict. Menu: 1. Chicken wings with chilli sauce"
+            ))
+            self.assertIn("just to Benedict", await self.hr("Today"))
+            self.assertIn("5 minutes after", await self.hr("5 minutes"))
+            self.assertIn("5 minutes after", await self.hr("What time is the cutoff"))
+            self.templates.assert_not_called()
+            self.assertIn("09:05", await self.hr("Send"))
+            self.templates.assert_awaited_once_with(recipient, "1", ["Benedict"])
+            self.assertIn("09:05", await self.hr("What time is the cutoff"))
+            self.assertIn("Order saved", logic.handle_staff_reply(recipient, "Benedict", "1"))
+            summary = await self.hr("Send summary")
+            self.assertIn("Chicken wings with chilli sauce", summary)
+            self.assertFalse(db.get_flag(f"broadcast_done:{logic.today()}"))
+            interpret.assert_not_called()
+
+    async def test_name_after_recipient_question_without_ai(self):
+        self.main.CONVERSATIONAL = True
+        db.upsert_staff("233241234567", "Benedict")
+        await self.hr("Menu today: Rice")
+        with patch.object(ai, "interpret_hr", side_effect=TimeoutError) as interpret:
+            self.assertIn("who", await self.hr("Can you send a menu to just one person?"))
+            self.assertIn("Benedict only", await self.hr("Benedict"))
+            self.templates.assert_awaited_once_with("233241234567", "1", ["Benedict"])
             self.assertEqual(interpret.call_count, 1)
