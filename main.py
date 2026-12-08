@@ -24,7 +24,7 @@ APP_SECRET = os.getenv("APP_SECRET", "")          # only if the provider signs w
 WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET", "")  # add ?secret=... to the callback URL
 HR_NUMBERS = {wa.normalize_phone(n) for n in os.getenv("HR_NUMBERS", "").split(",") if n.strip()}
 TEMPLATE_ID = os.getenv("TEMPLATE_ID", "")        
-CONVERSATIONAL = os.getenv("CONVERSATIONAL", "0") == "1"
+CONVERSATIONAL = os.getenv("CONVERSATIONAL", "1") == "1"
 DEBUG = os.getenv("DEBUG_WEBHOOK", "1") == "1"    
 
 app = FastAPI()
@@ -90,9 +90,14 @@ async def broadcast_menu_prompt(day) -> str:
     staff = await run_in_threadpool(db.get_staff)
     if not staff:
         return "No staff loaded yet. Add people with: Add Tutu 0241234567"
+    await run_in_threadpool(db.set_flag, f"broadcast_paused:{day}", "")
     for s in staff:
+        if await run_in_threadpool(db.get_flag, f"broadcast_paused:{day}"):
+            return "I stopped sending the menu. Messages already sent are still delivered."
         await wa.send_template(s["phone"], TEMPLATE_ID, [s["name"] or "there"])
         await asyncio.sleep(0.2)
+    if await run_in_threadpool(db.get_flag, f"broadcast_paused:{day}"):
+        return "I stopped sending the menu. Messages already sent are still delivered."
     planned_minutes = await run_in_threadpool(db.get_flag, f"close_minutes:{day}")
     preset_cutoff = await run_in_threadpool(logic.get_close, day)
     close, first = await run_in_threadpool(logic.mark_broadcast, day)
@@ -102,6 +107,44 @@ async def broadcast_menu_prompt(day) -> str:
         duration = f" ({planned_minutes or logic.WINDOW_MIN} minutes after Send)" if preset_cutoff is None else ""
         return f"Menu for {label} sent to {len(staff)} staff. Orders close {when}{duration}."
     return f"Menu for {label} re-sent to {len(staff)} staff. Orders still close {when}."
+
+
+async def send_menu_to_one(day, recipient):
+    if not TEMPLATE_ID:
+        return "The WhatsApp menu template isn't configured yet."
+    if logic.orders_closed(day):
+        return f"Orders for {logic.format_day(day)} are closed. Reopen them before sending the menu."
+    if re.fullmatch(r"\+?\d[\d ().-]*", recipient):
+        phone = wa.normalize_phone(recipient)
+        if not re.fullmatch(r"[1-9]\d{10,14}", phone):
+            return "Could you send one complete WhatsApp number, including the country code?"
+        name = await run_in_threadpool(db.staff_name, phone)
+    else:
+        matches = await run_in_threadpool(db.find_staff, recipient)
+        if len(matches) != 1:
+            return "I couldn't identify one recipient. What's their WhatsApp number?"
+        phone, name = matches[0]["phone"], matches[0]["name"]
+    result = await wa.send_template(phone, TEMPLATE_ID, [name or "there"])
+    status = getattr(result, "status_code", None)
+    if isinstance(status, int) and not 200 <= status < 300:
+        return "WhatsApp didn't accept the menu message. Please try again."
+    return (f"I sent the menu prompt for {logic.format_day(day)} to {name or phone} only. "
+            "The staff-wide send and its cutoff are unchanged.")
+
+
+async def pause_menu_sends(phone, day=None):
+    days = [day] if day else await run_in_threadpool(logic.open_days)
+    pending = await run_in_threadpool(hr.state, phone)
+    if pending.get("awaiting_recipient") or pending.get("request", [None])[0] in {"send_one", "send_menu"}:
+        pending.pop("request", None)
+        pending.pop("asked_at", None)
+        pending.pop("awaiting_recipient", None)
+        await run_in_threadpool(hr.set_state, phone, pending)
+    for value in days:
+        await run_in_threadpool(db.set_flag, f"broadcast_paused:{value}", "1")
+    if not days:
+        return "Okay, I won't send anything. There’s no open menu broadcast to pause."
+    return "Okay, I paused staff-wide sends and reminders for the menu. Lunch orders are unchanged."
 
 
 def _digest(text: str) -> str:
@@ -127,12 +170,21 @@ async def maybe_send_early_summary(day):
 
 async def handle_hr(text: str, phone: str = ""):
     """Return None when HR is placing an order through the staff flow."""
+    greeting = logic.greeting(text, admin=True)
+    if greeting:
+        if CONVERSATIONAL:
+            await run_in_threadpool(hr.remember, phone, text, greeting)
+        return greeting
     if hr.asks_for_staff_list(text):
         reply = await run_in_threadpool(logic.staff_command, "Staff")
         if CONVERSATIONAL:
             await run_in_threadpool(hr.remember, phone, text, reply)
         return reply
     if not CONVERSATIONAL:
+        if _broadcast_stop(text):
+            return await pause_menu_sends(phone)
+        if _restricted_audience(text):
+            return "I can help send to one person when conversational mode is enabled."
         return await _handle_hr_command(text, phone)
     reply = await _handle_conversational_hr(text.strip(), phone)
     await run_in_threadpool(hr.remember, phone, text, reply)
@@ -174,8 +226,29 @@ async def _handle_hr_command(text, phone, conversational=False):
     return await run_in_threadpool(logic.handle_hr_menu, phone, text, conversational)
 
 
+def _broadcast_stop(text):
+    text = text.casefold().replace("’", "'")
+    return bool(re.search(r"\b(?:don't|do not|stop|cancel)\s+(?:send(?:ing)?|broadcast(?:ing)?|(?:the )?menu (?:send|broadcast))\b", text)
+                or re.search(r"\bcancel\b.*\b(?:send|broadcast)\b", text))
+
+
+def _restricted_audience(text):
+    if not re.search(r"\b(?:send|forward|share|broadcast)\b", text, re.I):
+        return False
+    if re.search(r"\b(?:only|just|one person|single recipient)\b|\d{7,}", text, re.I):
+        return True
+    target = re.search(r"\bto\s+(.+)", text, re.I)
+    return bool(target and not re.match(
+        r"(?:all|everyone|everybody|staff|the staff|the team)\b", target[1], re.I
+    ))
+
+
 async def _handle_conversational_hr(text, phone):
     lower = text.lower()
+    if _broadcast_stop(text):
+        _, hint = logic.split_day(text)
+        day = await run_in_threadpool(hr.target_day, phone, hint) if hint else None
+        return await pause_menu_sends(phone, day)
     if lower in {"yes", "no"}:
         # A menu replacement uses its own Phase 1 confirmation.
         reply = await run_in_threadpool(logic.handle_hr_menu, phone, text, True)
@@ -192,16 +265,36 @@ async def _handle_conversational_hr(text, phone):
     known = await _handle_hr_command(text, phone, conversational=True)
     if known is not None:
         return known
-    if await run_in_threadpool(logic.is_simple_staff_reply, phone, text):
+    pending = await run_in_threadpool(hr.state, phone)
+    recipient_reply = (
+        pending.get("awaiting_recipient") is not None
+        and logic.seconds_since(pending["awaiting_recipient"]) < 86400
+        and re.fullmatch(r"\+?\d[\d ().-]{8,}", text)
+    )
+    if not recipient_reply and await run_in_threadpool(logic.is_simple_staff_reply, phone, text):
         return None
 
-    pending = await run_in_threadpool(hr.state, phone)
     date_reply = logic.date_answer(text)
-    if date_reply and pending.get("request") and logic.seconds_since(pending["asked_at"]) < 86400:
+    if recipient_reply:
+        action, args = "send_one", {"recipient": text}
+    elif date_reply and pending.get("request") and logic.seconds_since(pending["asked_at"]) < 86400:
         action, args = pending["request"]
         args = {**args, "day": date_reply}
     else:
-        action, args = await run_in_threadpool(hr.interpret, phone, text)
+        direct = re.fullmatch(r"(?:send|forward)(?: the menu)?(?: only)? to (\+?\d[\d ()-]+)", text, re.I)
+        if direct:
+            action, args = "send_one", {"recipient": direct[1]}
+        else:
+            action, args = await run_in_threadpool(hr.interpret, phone, text)
+    if action == "send_one_info" or (_restricted_audience(text) and action in {None, "send_menu", "order"}):
+        await run_in_threadpool(hr.set_state, phone, {**pending, "awaiting_recipient": logic._ts()})
+        return hr.SINGLE_SEND_HELP
+    if action == "chat":
+        return hr.redact(args["reply"][:400])
+    if action == "stop_sending":
+        hint = args.get("day")
+        day = await run_in_threadpool(hr.target_day, phone, hint) if hint else None
+        return await pause_menu_sends(phone, day)
     if action is None:
         return hr.HELP
     if action == "order":
@@ -236,6 +329,8 @@ async def _handle_conversational_hr(text, phone):
     if not await run_in_threadpool(db.get_menu, day):
         return f"No menu is saved for {logic.format_day(day)}. Please send the dishes first."
     await run_in_threadpool(hr.set_state, phone, {"day": day})
+    if action == "send_one":
+        return await send_menu_to_one(day, args["recipient"])
     if action == "send_menu":
         return await _send_hr_menu(day, phone, True)
     if action == "summary":
@@ -299,7 +394,7 @@ async def receive(request: Request, secret: Optional[str] = Query(None)):
                     await run_in_threadpool(db.ensure_staff, sender, profile_name or sender)
                 name = await run_in_threadpool(db.staff_name, sender) or profile_name or sender
                 handler = staff.handle_reply if CONVERSATIONAL else logic.handle_staff_reply
-                reply = await run_in_threadpool(handler, sender, name, text)
+                reply = logic.greeting(text) or await run_in_threadpool(handler, sender, name, text)
         except Exception as e:  # never let one bad message crash the webhook
             print("ERROR", repr(e))
             reply = "Erm, something went wrong on my side. Please try again or tell HR."
@@ -318,12 +413,16 @@ async def receive(request: Request, secret: Optional[str] = Query(None)):
 
 async def maybe_send_reminders(day):
     """Once per day, shortly before closing, resend the menu prompt to staff who haven't ordered."""
-    if not TEMPLATE_ID or not await run_in_threadpool(logic.reminder_due, day):
+    if not TEMPLATE_ID or await run_in_threadpool(db.get_flag, f"broadcast_paused:{day}"):
+        return
+    if not await run_in_threadpool(logic.reminder_due, day):
         return
     if not await run_in_threadpool(db.claim_flag, f"reminder_sent:{day}", "1"):
         return
     todo = await run_in_threadpool(logic.outstanding_staff, day)
     for s in todo:
+        if await run_in_threadpool(db.get_flag, f"broadcast_paused:{day}"):
+            return
         await wa.send_template(s["phone"], TEMPLATE_ID, [s["name"] or "there"])
         await asyncio.sleep(0.2)
     if todo:

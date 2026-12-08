@@ -15,6 +15,10 @@ FIELDS = {
     "save_menu": {"menu_text": str, "date_hint": str},
     "set_close": {"day": str, "minutes": int, "time": str, "cutoff_day": str},
     "send_menu": {"day": str},
+    "send_one": {"day": str, "recipient": str},
+    "send_one_info": {},
+    "stop_sending": {"day": str},
+    "chat": {"reply": str},
     "close_now": {"day": str},
     "extend": {"day": str, "minutes": int},
     "summary": {"day": str},
@@ -27,11 +31,15 @@ FIELDS = {
 }
 
 REQUIRED = {
+    "send_one": {"recipient"},
+    "chat": {"reply"},
     "extend": {"minutes"},
     "add_staff": {"name", "phone"},
     "remove_staff": {"target"},
     "clarify": {"question"},
 }
+
+SINGLE_SEND_HELP = "Yes. Tell me who should get the lunch menu. A name on the staff list or one WhatsApp number works."
 
 HELP = ("Try Menu: followed by the dishes, Send, Summary, Extend 15, "
         "Staff, Add Ama 0241234567, or Remove Ama.")

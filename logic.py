@@ -204,6 +204,14 @@ def extend_orders(minutes, day=None):
     return f"Orders for {format_day(day)} now close {when}."
 
 
+def greeting(text, admin=False):
+    if not re.fullmatch(r"(?:hi+|hello|hey+|good (?:morning|afternoon|evening))[ !.👋]*", text.strip(), re.I):
+        return None
+    if admin:
+        return "Hi! What can I help with for lunch today? You can send me a menu, set a cutoff, or ask about orders."
+    return "Hi! How can I help with lunch? You can ask what's on the menu or check your order."
+
+
 MENU_WORDS = {"menu", "view menu", "hi", "hello", "hey", "todays menu", "today's menu", "what's for lunch", "wagwan wi di lunch",
               "what we dey chop", "wey chow dey"}
 SKIP_WORDS = {"none", "not eating", "skip", "no lunch", "ano dey chop", "no lie", "echill chale"}
