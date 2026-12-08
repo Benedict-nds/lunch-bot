@@ -352,7 +352,7 @@ class LunchDateTests(unittest.IsolatedAsyncioTestCase):
         ]) as interpret:
             self.assertIn("Hi!", await self.hr("Hi"))
             self.assertIn("who", await self.hr("Can you send a menu to just one person?"))
-            self.assertIn("who", await self.hr("Send to Ama"))  # Misclassification cannot broadcast.
+            self.assertIn("who", await self.hr("Send to Unknown Person"))  # Misclassification cannot broadcast.
             self.templates.assert_not_called()
             self.assertIn("only", await self.hr(f"Send only to {recipient}"))
             self.templates.assert_awaited_once_with(recipient, "1", ["there"])
@@ -426,7 +426,7 @@ class LunchDateTests(unittest.IsolatedAsyncioTestCase):
         db.upsert_staff("233241234567", "Benedict")
         await self.hr("Menu today: Old dish")
         with patch.object(ai, "interpret_hr", side_effect=TimeoutError) as interpret:
-            self.assertIn("Who should get", await self.hr("Please deliver this. Dishes: Fried rice"))
+            self.assertIn("Who should get", await self.hr("Please deliver this to only one person. Dishes: Fried rice"))
             self.assertIn("Who should get", await self.hr("Tomorrow"))
             self.assertIn("just to Benedict", await self.hr("Benedict"))
             self.assertEqual(db.get_menu("2026-12-05")["raw"], "Fried rice")
@@ -455,3 +455,37 @@ class LunchDateTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(hr.cutoff_answer("Close orders at 1:45pm"), {"time": "13:45"})
         db.upsert_staff("233241234568", "Ama Tutu")
         self.assertEqual(len(hr.find_recipient("Tutu")), 2)
+
+
+    async def test_selected_recipients_and_corrections_stay_in_one_delivery(self):
+        self.main.CONVERSATIONAL = True
+        db.upsert_staff("233241234567", "Michael")
+        db.upsert_staff("233241234568", "D’Angelo")
+        await self.hr("Menu today: Rice")
+        with patch.object(ai, "interpret_hr", return_value={
+            "action": "send_selected", "recipients": ["Michael", "Angelo Junior"],
+        }):
+            self.assertIn("Angelo Junior", await self.hr("Could you get this to the people I mentioned?"))
+        self.templates.assert_not_called()
+        self.assertIn("Michael is on", await self.hr("Michael is on the staff list"))
+        self.templates.assert_not_called()
+        self.assertIn("Michael, D’Angelo only", await self.hr("D'Angelo"))
+        self.assertEqual([call.args[0] for call in self.templates.await_args_list],
+                         ["233241234567", "233241234568"])
+        self.assertFalse(db.get_flag(f"broadcast_done:{logic.today()}"))
+
+    async def test_named_list_and_default_staff_audience(self):
+        self.main.CONVERSATIONAL = True
+        db.upsert_staff("233241234567", "Michael")
+        db.upsert_staff("233241234568", "D’Angelo")
+        await self.hr("Menu today: Rice")
+        await self.hr("In 5 minutes")
+        with patch.object(ai, "interpret_hr", side_effect=TimeoutError) as interpret:
+            self.assertIn("09:05", await self.hr("Send to only Michael and D’Angelo"))
+            self.assertEqual([call.args[0] for call in self.templates.await_args_list],
+                             ["233241234567", "233241234568"])
+            self.templates.reset_mock()
+            self.assertIn("sent to 3 staff", await self.hr("Send the menu"))
+            self.assertEqual({call.args[0] for call in self.templates.await_args_list},
+                             {"ama", "233241234567", "233241234568"})
+            interpret.assert_not_called()

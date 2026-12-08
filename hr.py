@@ -16,6 +16,8 @@ FIELDS = {
     "set_close": {"day": str, "minutes": int, "time": str, "cutoff_day": str},
     "send_menu": {"day": str},
     "send_one": {"day": str, "recipient": str, "menu_text": str},
+    "send_selected": {"day": str, "recipients": list, "menu_text": str},
+    "staff_lookup": {"name": str},
     "send_one_info": {},
     "stop_sending": {"day": str},
     "chat": {"reply": str},
@@ -32,6 +34,8 @@ FIELDS = {
 }
 
 REQUIRED = {
+    "send_selected": {"recipients"},
+    "staff_lookup": {"name"},
     "send_one": {"recipient"},
     "chat": {"reply"},
     "extend": {"minutes"},
@@ -40,7 +44,7 @@ REQUIRED = {
     "clarify": {"question"},
 }
 
-SINGLE_SEND_HELP = "Yes. Tell me who should get the lunch menu. A name on the staff list or one WhatsApp number works."
+SINGLE_SEND_HELP = "Yes. Tell me who should get the lunch menu. Staff names or WhatsApp numbers work."
 
 HELP = "I couldn’t understand that lunch request. Could you say what you’d like me to do?"
 
@@ -136,7 +140,13 @@ def interpret(phone, text):
                         and ("cutoff_day" not in args or "time" in args)
                     )
                 )
-                if valid:
+                if valid and action == "send_selected":
+                    recipients = args["recipients"]
+                    valid = bool(recipients) and all(type(value) is str and value.strip() for value in recipients)
+                    if valid:
+                        return "send_one", {**{key: value for key, value in args.items() if key != "recipients"},
+                                            "recipient": ", ".join(recipients)}
+                elif valid:
                     return action, args
         return None, {}
     except Exception as exc:
@@ -161,6 +171,28 @@ def find_recipient(text):
         person for person in db.get_staff()
         if words <= set(re.findall(r"[^\W_]+", person["name"].casefold()))
     ]
+
+
+def recipient_entries(text):
+    return [part.strip() for part in re.split(r"[,;\n]+|\s+and\s+|\s*&\s*", text, flags=re.I)
+            if part.strip() and part.strip().casefold() != "and"]
+
+
+def resolve_recipients(entries):
+    """Resolve every target independently and deduplicate by phone."""
+    people, unresolved = {}, []
+    for index, entry in enumerate(entries):
+        if re.fullmatch(r"\+?\d[\d ().-]*", entry):
+            phone = normalize_phone(entry)
+            matches = [{"phone": phone, "name": db.staff_name(phone)}] if re.fullmatch(r"[1-9]\d{10,14}", phone) else []
+        else:
+            matches = find_recipient(entry)
+        if len(matches) == 1:
+            person = matches[0]
+            people[person["phone"]] = person["name"] or person["phone"]
+        else:
+            unresolved.append((index, [person["name"] for person in matches]))
+    return people, unresolved
 
 
 def cutoff_answer(text):

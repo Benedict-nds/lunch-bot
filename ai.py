@@ -50,11 +50,14 @@ Actions and fields:
   clock time, ask whether it is AM or PM when context does not resolve it.
 - send_menu: optional day. This messages the whole staff list. Choose it only for
   an actual send request with no named or restricted audience.
-- send_one: recipient (one name or phone), optional day, optional menu_text.
-  When HR supplies both an audience and dishes, include both in this action.
-  A bare name or phone answering a recipient question is that recipient.
-  "Can you send a menu to just one person?" is a capability question, so use
-  send_one_info instead. No send occurs. A missing recipient also uses send_one_info.
+- send_selected: recipients (array with one staff name or phone per entry),
+  optional day and menu_text. Use this for any explicitly selected audience,
+  including a reply listing several recipients. Preserve all names, the dishes
+  and the date from the conversation. "Michael and D’Angelo" is two recipients.
+- send_one_info: a capability question or an explicitly restricted send missing
+  its recipients. Otherwise, when no audience is specified, send_menu means everyone.
+- staff_lookup: name. Use for questions or corrections about whether a person
+  is on the staff list. Checking never sends any messages.
 - stop_sending: optional day. "Cancel, don't send anymore to everybody" pauses
   staff messages. It never cancels a personal order.
 - close_now, summary: optional day (lunch date). "Send summary" means reply to HR
