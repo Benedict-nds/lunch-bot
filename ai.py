@@ -48,7 +48,11 @@ Actions and fields:
 - add_staff: name and phone as strings.
 - remove_staff: target (name or phone).
 - list_staff, order: no fields. Use order when HR is placing, updating, or asking about their own meal.
-- clarify: question. Use this for ambiguity or requests outside lunch administration.
+- clarify: question. Use this only when a lunch request needs missing information.
+- other: no fields. Use it for unrelated requests.
+A pasted list of dishes is a save_menu request, even without a command prefix.
+Answering a question about a draft menu takes precedence over interpreting that
+message as a new request. Asking who is on the staff list requires no lunch date.
 Use today, tomorrow, a weekday, or YYYY-MM-DD for date fields. Convert unambiguous
 dated phrases to YYYY-MM-DD using the Ghana clock in context. Keep lunch date
 and cutoff date separate. Leave missing fields absent. Never infer a lunch date

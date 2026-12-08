@@ -15,7 +15,7 @@ QUESTIONS = {
     "popular": {"what's popular", "what is popular", "popular"},
 }
 ACTIONS = {*QUESTIONS, "order", "change", "cancel", "skip", "show_menu", "other"}
-FALLBACK = "Reply with a menu number, dish name, MENU, or NONE."
+FALLBACK = "I can help with the menu, your lunch order, popular picks, or when orders close."
 
 
 def stored_messages(phone):
@@ -132,9 +132,11 @@ def handle_reply(phone, name, text):
 
 
 def _reply(phone, name, text):
-    if not logic.latest_menu_day():
-        return "No menu has been posted yet. Please check back soon."
     body, hint = logic.split_day(text)
+    if not hint and db.get_flag(f"route:{phone}"):
+        hint = logic.date_answer(text)
+    if not hint and not logic.open_days() and not db.get_menu(logic.today()):
+        return "There is no open lunch menu right now."
     day = None
     if hint:
         day, body, question = logic.resolve_order_day(phone, text)
@@ -163,6 +165,8 @@ def _reply(phone, name, text):
         day, body, question = logic.resolve_order_day(phone, text)
         if question:
             return question
+    if day is None:
+        return "There is no open lunch menu right now."
     if action in QUESTIONS or action == "show_menu":
         return answer(phone, day, action)
     if action in {"skip", "cancel"}:

@@ -23,6 +23,7 @@ FIELDS = {
     "list_staff": {},
     "order": {},
     "clarify": {"question": str},
+    "other": {},
 }
 
 REQUIRED = {
@@ -34,6 +35,14 @@ REQUIRED = {
 
 HELP = ("Try Menu: followed by the dishes, Send, Summary, Extend 15, "
         "Staff, Add Ama 0241234567, or Remove Ama.")
+
+
+def asks_for_staff_list(text):
+    words = re.sub(r"[^a-z ]", "", text.casefold().replace("’", "'")).split()
+    return " ".join(words) in {
+        "staff", "staff list", "whats the staff list", "what is the staff list",
+        "show me the staff list", "show staff list", "list staff",
+    }
 
 
 def state(phone):
@@ -134,8 +143,15 @@ def interpret(phone, text):
 def target_day(phone, hint=None):
     if hint:
         return logic.resolve_lunch_date(hint, logic._now(), allow_past=True)
-    current = state(phone)
-    return (current.get("day") if current.get("awaiting") else None) or logic.latest_menu_day()
+    current = state(phone).get("day")
+    available = logic.open_days()
+    if current and (current in available or current == logic.today()):
+        return current
+    if len(available) == 1:
+        return available[0]
+    if not available and db.get_menu(logic.today()):
+        return logic.today()
+    return None
 
 
 def _menu_version(day):
