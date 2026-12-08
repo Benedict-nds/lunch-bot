@@ -14,7 +14,7 @@ QUESTIONS = {
     "closing_time": {"when do orders close", "what time do orders close", "closing time"},
     "popular": {"what's popular", "what is popular", "popular"},
 }
-ACTIONS = {*QUESTIONS, "order", "change", "cancel", "skip", "show_menu", "other"}
+ACTIONS = {*QUESTIONS, "order", "change", "cancel", "skip", "show_menu", "chat", "other"}
 FALLBACK = "I can help with the menu, your lunch order, popular picks, or when orders close."
 
 
@@ -72,8 +72,11 @@ def context(phone):
 
 def valid_action(result):
     return (
-        isinstance(result, dict) and set(result) <= {"action", "day"}
+        isinstance(result, dict) and set(result) <= {"action", "day", "reply"}
         and isinstance(result.get("action"), str) and result["action"] in ACTIONS
+        and (("reply" not in result) if result["action"] != "chat" else (
+            isinstance(result.get("reply"), str) and 0 < len(result["reply"].strip()) <= 400
+        ))
         and (result.get("day") is None or (
             isinstance(result["day"], str)
             and logic.resolve_lunch_date(result["day"], logic._now(), allow_past=True) is not None
@@ -132,11 +135,12 @@ def handle_reply(phone, name, text):
 
 
 def _reply(phone, name, text):
+    greeting = logic.greeting(text)
+    if greeting:
+        return greeting
     body, hint = logic.split_day(text)
     if not hint and db.get_flag(f"route:{phone}"):
         hint = logic.date_answer(text)
-    if not hint and not logic.open_days() and not db.get_menu(logic.today()):
-        return "There is no open lunch menu right now."
     day = None
     if hint:
         day, body, question = logic.resolve_order_day(phone, text)
@@ -155,6 +159,8 @@ def _reply(phone, name, text):
             if result is None:
                 return FALLBACK
             action = result["action"]
+            if action == "chat":
+                return redact(result["reply"])
             if result.get("day") and not day:
                 day, _, question = logic.resolve_order_day(phone, f"{body} for {result['day']}")
                 if question:
