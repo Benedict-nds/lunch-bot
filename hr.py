@@ -148,7 +148,28 @@ def interpret(phone, text):
                 redact(json.dumps(result, ensure_ascii=False, default=str)), valid))
 
 
+def find_recipient(text):
+    """Prefer exact matches, then match whole name words without guessing between people."""
+    text = text.strip()
+    exact = db.find_staff(text)
+    if exact:
+        return exact
+    words = set(re.findall(r"[^\W_]+", text.casefold()))
+    if not words or not all(word.isalpha() for word in words):
+        return []
+    return [
+        person for person in db.get_staff()
+        if words <= set(re.findall(r"[^\W_]+", person["name"].casefold()))
+    ]
+
+
 def cutoff_answer(text):
+    text = re.sub(
+        r"^(?:please\s+)?(?:(?:set|make|change|move)\s+(?:the\s+)?"
+        r"(?:cut[\s-]*off|closing time|it)\s+(?:to|for|at|in)\s+|"
+        r"(?:close|end)(?:\s+(?:the\s+)?orders)?\s+(?:at|in)\s+)",
+        "", text.strip(), flags=re.I,
+    )
     duration = re.fullmatch(
         r"(?:in\s+|give them\s+)?(?:(\d{1,9})|(an?|one))\s*(minutes?|mins?|hours?|hrs?)[.!]?",
         text.strip(), re.I,

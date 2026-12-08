@@ -120,9 +120,12 @@ async def send_menu_to_one(day, recipient):
             return "Could you send one complete WhatsApp number, including the country code?"
         name = await run_in_threadpool(db.staff_name, phone)
     else:
-        matches = await run_in_threadpool(db.find_staff, recipient)
-        if len(matches) != 1:
-            return "I couldn't identify one recipient. What's their WhatsApp number?"
+        matches = await run_in_threadpool(hr.find_recipient, recipient)
+        if len(matches) > 1:
+            names = " or ".join(person["name"] for person in matches)
+            return f"I found more than one match: {names}. Which person should get the menu?"
+        if not matches:
+            return f"I couldn’t find {recipient} on the staff list. What’s their WhatsApp number?"
         phone, name = matches[0]["phone"], matches[0]["name"]
     result = await wa.send_template(phone, TEMPLATE_ID, [name or "there"])
     status = getattr(result, "status_code", None)
@@ -295,12 +298,18 @@ async def _hold_menu_delivery(text, phone):
     if recipient.casefold() in {"all", "everyone", "everybody", "staff", "the staff", "the team", "all staff"}:
         return await run_in_threadpool(logic.save_hr_menu, phone, dishes, hint, True)
     if recipient and (re.fullmatch(r"\+?\d[\d ().-]{8,}", recipient)
-                      or await run_in_threadpool(db.find_staff, recipient)):
+                      or len(await run_in_threadpool(hr.find_recipient, recipient)) == 1):
         return await run_in_threadpool(logic.save_hr_menu, phone, dishes, hint, True, recipient)
     await run_in_threadpool(
         db.set_flag, f"hr_menu:{phone}",
         json.dumps({"raw": dishes, "needs_recipient": True, "date_hint": hint}),
     )
+    if recipient:
+        matches = await run_in_threadpool(hr.find_recipient, recipient)
+        if matches:
+            names = " or ".join(person["name"] for person in matches)
+            return f"I have the new dishes. Did you mean {names}?"
+        return f"I have the new dishes, but couldn’t find {recipient}. What’s their WhatsApp number?"
     return "I have the new dishes. Who should get this menu? A staff name or WhatsApp number works."
 
 
@@ -331,7 +340,7 @@ async def _handle_conversational_hr(text, phone):
         date = logic.date_answer(text)
         if date:
             await run_in_threadpool(db.set_flag, f"hr_menu:{phone}", json.dumps({**draft, "date_hint": date}))
-        elif re.fullmatch(r"\+?\d[\d ().-]{8,}", text) or await run_in_threadpool(db.find_staff, text):
+        elif re.fullmatch(r"\+?\d[\d ().-]{8,}", text) or len(await run_in_threadpool(hr.find_recipient, text)) == 1:
             return await run_in_threadpool(
                 logic.save_hr_menu, phone, draft["raw"], draft.get("date_hint"), True, text
             )
@@ -344,7 +353,7 @@ async def _handle_conversational_hr(text, phone):
         pending.get("awaiting_recipient") is not None
         and logic.seconds_since(pending["awaiting_recipient"]) < 86400
         and (re.fullmatch(r"\+?\d[\d ().-]{8,}", text)
-             or await run_in_threadpool(db.find_staff, text))
+             or await run_in_threadpool(hr.find_recipient, text))
     )
     if not recipient_reply and await run_in_threadpool(logic.is_simple_staff_reply, phone, text):
         return None
@@ -356,9 +365,15 @@ async def _handle_conversational_hr(text, phone):
         return "I have the recipient and the new dishes. Which day is this menu for?"
 
     date_reply = logic.date_answer(text)
-    cutoff_reply = hr.cutoff_answer(text) if pending.get("awaiting") == "cutoff" else None
+    explicit_cutoff = re.match(
+        r"^(?:please\s+)?(?:set|change|move|make)\s+(?:the\s+)?(?:cut[\s-]*off|closing time)\b",
+        text, re.I,
+    )
+    cutoff_reply = hr.cutoff_answer(text) if pending.get("awaiting") == "cutoff" or explicit_cutoff else None
     if cutoff_reply:
-        action, args = "set_close", {"day": pending["day"], **cutoff_reply}
+        action, args = "set_close", cutoff_reply
+        if pending.get("day"):
+            args["day"] = pending["day"]
     elif recipient_reply:
         action, args = "send_one", {"recipient": text}
     elif date_reply and pending.get("request") and logic.seconds_since(pending["asked_at"]) < 86400:
