@@ -49,6 +49,10 @@ SCHEMA = [
         status TEXT, question TEXT, PRIMARY KEY (day, phone))""",
     "CREATE TABLE IF NOT EXISTS staff (phone TEXT PRIMARY KEY, name TEXT)",
     "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT)",
+    "CREATE TABLE IF NOT EXISTS chat_log (phone TEXT, ts BIGINT, role TEXT, text TEXT)",
+    "CREATE INDEX IF NOT EXISTS chat_log_phone_ts ON chat_log (phone, ts)",
+    """CREATE TABLE IF NOT EXISTS ai_log (
+        ts BIGINT, phone TEXT, role TEXT, input TEXT, output TEXT, ok BOOLEAN)""",
 ]
 
 
@@ -82,7 +86,7 @@ def save_menu(day, raw, items, replace=False):
                ON CONFLICT (day) DO UPDATE SET raw=excluded.raw, items_json=excluded.items_json""",
             (day, raw, json.dumps(items, ensure_ascii=False)),
         )
-        for flag in ("close_at", "broadcast_done", "broadcast_at", "summary_sent",
+        for flag in ("close_at", "close_minutes", "broadcast_done", "broadcast_at", "summary_sent",
                      "early_sent", "reminder_sent", "confirm_replace"):
             execute("DELETE FROM meta WHERE key=?", (f"{flag}:{day}",))
         execute(
@@ -203,3 +207,17 @@ def claim_flag(key, value):
            ON CONFLICT (key) DO UPDATE SET value=excluded.value WHERE meta.value=''""",
         (key, value), "rowcount",
     ) == 1
+
+
+def reserve_model_call(phone, now):
+    """Reserve one of 20 calls in a rolling hour, across concurrent requests."""
+    key = f"model_calls:{phone}"
+    run("INSERT INTO meta (key, value) VALUES (?,?) ON CONFLICT (key) DO NOTHING", (key, "[]"))
+    while True:
+        previous = get_flag(key)
+        calls = [ts for ts in json.loads(previous) if ts > now - 3600]
+        if len(calls) >= 20:
+            return False
+        if run("UPDATE meta SET value=? WHERE key=? AND value=?",
+                  (json.dumps([*calls, now]), key, previous), "rowcount"):
+            return True

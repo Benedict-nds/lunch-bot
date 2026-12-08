@@ -4,6 +4,7 @@ import hashlib
 import hmac
 import json
 import os
+import re
 from typing import Optional
 
 from dotenv import load_dotenv
@@ -14,6 +15,8 @@ load_dotenv()
 
 import db  # noqa: E402
 import logic  # noqa: E402
+import hr  # noqa: E402
+import staff  # noqa: E402
 import wa  # noqa: E402
 
 VERIFY_TOKEN = os.getenv("VERIFY_TOKEN", "")
@@ -21,6 +24,7 @@ APP_SECRET = os.getenv("APP_SECRET", "")          # only if the provider signs w
 WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET", "")  # add ?secret=... to the callback URL
 HR_NUMBERS = {wa.normalize_phone(n) for n in os.getenv("HR_NUMBERS", "").split(",") if n.strip()}
 TEMPLATE_ID = os.getenv("TEMPLATE_ID", "")        
+CONVERSATIONAL = os.getenv("CONVERSATIONAL", "0") == "1"
 DEBUG = os.getenv("DEBUG_WEBHOOK", "1") == "1"    
 
 app = FastAPI()
@@ -89,11 +93,14 @@ async def broadcast_menu_prompt(day) -> str:
     for s in staff:
         await wa.send_template(s["phone"], TEMPLATE_ID, [s["name"] or "there"])
         await asyncio.sleep(0.2)
+    planned_minutes = await run_in_threadpool(db.get_flag, f"close_minutes:{day}")
+    preset_cutoff = await run_in_threadpool(logic.get_close, day)
     close, first = await run_in_threadpool(logic.mark_broadcast, day)
     when = logic.format_cutoff(close)
     label = logic.format_day(day)
     if first:
-        return f"Menu for {label} sent to {len(staff)} staff. Orders close {when} ({logic.WINDOW_MIN} minutes after Send)."
+        duration = f" ({planned_minutes or logic.WINDOW_MIN} minutes after Send)" if preset_cutoff is None else ""
+        return f"Menu for {label} sent to {len(staff)} staff. Orders close {when}{duration}."
     return f"Menu for {label} re-sent to {len(staff)} staff. Orders still close {when}."
 
 
@@ -119,7 +126,24 @@ async def maybe_send_early_summary(day):
 
 
 async def handle_hr(text: str, phone: str = ""):
-    """Handle Phase 1 commands. Return None when HR is placing a staff order."""
+    """Return None when HR is placing an order through the staff flow."""
+    if not CONVERSATIONAL:
+        return await _handle_hr_command(text, phone)
+    reply = await _handle_conversational_hr(text.strip(), phone)
+    await run_in_threadpool(hr.remember, phone, text, reply)
+    return reply
+
+
+async def _send_hr_menu(day, phone, conversational):
+    reply = await broadcast_menu_prompt(day)
+    if conversational and await run_in_threadpool(db.get_flag, f"broadcast_done:{day}"):
+        pending = await run_in_threadpool(hr.state, phone)
+        if pending.get("day") == day and pending.get("awaiting") == "cutoff":
+            await run_in_threadpool(hr.set_state, phone, {"day": day})
+    return reply
+
+
+async def _handle_hr_command(text, phone, conversational=False):
     text = text.strip()
     command = await run_in_threadpool(logic.hr_day_command, text)
     if command:
@@ -135,12 +159,73 @@ async def handle_hr(text: str, phone: str = ""):
         if action == "summary":
             return await run_in_threadpool(logic.build_summary, day)
         if action == "send":
-            return await broadcast_menu_prompt(day)
+            return await _send_hr_menu(day, phone, conversational)
         return await run_in_threadpool(logic.extend_orders, int(action.split()[1]), day)
 
+    if conversational and text.lower().startswith("remove "):
+        return await run_in_threadpool(hr.request_removal, phone, text[7:].strip())
     if await run_in_threadpool(logic.is_hr_command, text) and not text.lower().startswith("menu"):
         return await run_in_threadpool(logic.staff_command, text)
-    return await run_in_threadpool(logic.handle_hr_menu, phone, text)
+    return await run_in_threadpool(logic.handle_hr_menu, phone, text, conversational)
+
+
+async def _handle_conversational_hr(text, phone):
+    lower = text.lower()
+    if lower in {"yes", "no"}:
+        # A menu replacement uses its own Phase 1 confirmation.
+        reply = await run_in_threadpool(logic.handle_hr_menu, phone, text, True)
+        if reply is not None:
+            return reply
+        reply, closed_day = await run_in_threadpool(hr.confirm, phone, lower)
+        if closed_day:
+            await maybe_send_cutoff_summary(closed_day)
+        return reply or "There's no change waiting for confirmation."
+
+    if await run_in_threadpool(hr.waiting_for_confirmation, phone):
+        return "Please reply Yes or No to confirm the pending change first."
+
+    known = await _handle_hr_command(text, phone, conversational=True)
+    if known is not None:
+        return known
+    if await run_in_threadpool(logic.is_simple_staff_reply, phone, text):
+        return None
+
+    action, args = await run_in_threadpool(hr.interpret, phone, text)
+    if action is None:
+        return hr.HELP
+    if action == "order":
+        return None
+    if action == "clarify":
+        return hr.redact(args["question"])
+    if action == "save_menu":
+        return await run_in_threadpool(
+            logic.save_hr_menu, phone, args.get("menu_text"), args.get("date_hint"), True
+        )
+    if action == "list_staff":
+        return await run_in_threadpool(logic.staff_command, "Staff")
+    if action == "add_staff":
+        if any(char in args["name"] for char in "\r\n") or not re.fullmatch(
+            r"\+?\d[\d .()-]*", args["phone"]
+        ):
+            return "What is the staff member's name and phone number?"
+        return await run_in_threadpool(logic.staff_command, f"Add {args['name']} {args['phone']}")
+    if action == "remove_staff":
+        return await run_in_threadpool(hr.request_removal, phone, args["target"])
+
+    day = await run_in_threadpool(hr.target_day, phone, args.pop("day", None))
+    if not day:
+        return "Which lunch date did you mean? I couldn't find that menu."
+    if not await run_in_threadpool(db.get_menu, day):
+        return f"No menu is saved for {logic.format_day(day)}. Please send the dishes first."
+    if action == "send_menu":
+        return await _send_hr_menu(day, phone, True)
+    if action == "summary":
+        return await run_in_threadpool(logic.build_summary, day)
+    if action == "extend":
+        return await run_in_threadpool(logic.extend_orders, args["minutes"], day)
+    if action == "close_now":
+        return await run_in_threadpool(hr.cutoff_confirmation, phone, day)
+    return await run_in_threadpool(hr.set_cutoff, phone, day, **args)
 
 
 @app.get("/webhook")
@@ -166,10 +251,11 @@ async def receive(request: Request, secret: Optional[str] = Query(None)):
         data = json.loads(raw or b"{}")
     except ValueError:
         return {"status": "ignored"}
+    messages = extract_messages(data)
     if DEBUG:
-        print("RAW", json.dumps(data, ensure_ascii=False)[:1500])
+        print("WEBHOOK messages:", len(messages))
 
-    for msg_id, sender, profile_name, text in extract_messages(data):
+    for msg_id, sender, profile_name, text in messages:
         if msg_id and msg_id in _seen_ids:
             continue
         _seen_ids.add(msg_id)
@@ -181,7 +267,6 @@ async def receive(request: Request, secret: Optional[str] = Query(None)):
             except Exception as exc:
                 print("REPLY ERROR", type(exc).__name__)
             continue
-        print(f"IN  {profile_name} ({sender}): {text}")
         try:
             reply = await handle_hr(text, sender) if sender in HR_NUMBERS else None
             if reply is None:
@@ -189,7 +274,8 @@ async def receive(request: Request, secret: Optional[str] = Query(None)):
                 if sender not in HR_NUMBERS:
                     await run_in_threadpool(db.ensure_staff, sender, profile_name or sender)
                 name = await run_in_threadpool(db.staff_name, sender) or profile_name or sender
-                reply = await run_in_threadpool(logic.handle_staff_reply, sender, name, text)
+                handler = staff.handle_reply if CONVERSATIONAL else logic.handle_staff_reply
+                reply = await run_in_threadpool(handler, sender, name, text)
         except Exception as e:  # never let one bad message crash the webhook
             print("ERROR", repr(e))
             reply = "Erm, something went wrong on my side. Please try again or tell HR."
