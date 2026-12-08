@@ -489,3 +489,47 @@ class LunchDateTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual({call.args[0] for call in self.templates.await_args_list},
                              {"ama", "233241234567", "233241234568"})
             interpret.assert_not_called()
+
+    async def test_extending_closed_menu_resends_prompt_without_resetting_cutoff(self):
+        await self.hr("Menu today: Rice")
+        await self.hr("Send")
+        self.now += timedelta(minutes=31)
+        self.templates.reset_mock()
+        reply = await self.hr("Extend 10")
+        self.assertIn("09:41", reply)
+        self.assertIn("resent the menu prompt to 1", reply)
+        self.templates.assert_awaited_once_with("ama", "1", ["Ama"])
+        self.assertFalse(logic.orders_closed(logic.today()))
+
+    async def test_conversational_extension_resends_only_to_targeted_people(self):
+        self.main.CONVERSATIONAL = True
+        await self.hr("Menu today: Rice")
+        await self.hr("5 minutes")
+        await self.hr("Send only to 233241234567")
+        self.now += timedelta(minutes=6)
+        self.templates.reset_mock()
+        with patch.object(ai, "interpret_hr", return_value={"action": "extend", "minutes": 10}):
+            reply = await self.hr("Give them another ten minutes")
+        self.assertIn("09:16", reply)
+        self.templates.assert_awaited_once_with("233241234567", "1", ["there"])
+        self.assertFalse(db.get_flag(f"broadcast_done:{logic.today()}"))
+
+
+    async def test_extension_only_contacts_unfinished_orders_and_allows_changes(self):
+        day = logic.today()
+        items = [{"id": 1, "name": "Rice"}, {"id": 2, "name": "Yam"}]
+        db.save_menu(day, "Rice and yam", items)
+        for phone, name in (("ben", "Ben"), ("eve", "Eve"), ("lee", "Lee")):
+            db.upsert_staff(phone, name)
+        await self.hr("Send")
+        logic.handle_staff_reply("ama", "Ama", "1")
+        logic.handle_staff_reply("ben", "Ben", "NONE")
+        db.save_order(day, "eve", "Eve", [{"item_id": 1}], "", "pending")
+        self.now += timedelta(minutes=31)
+        self.assertIn("closed", logic.handle_staff_reply("ama", "Ama", "2"))
+        self.templates.reset_mock()
+        reply = await self.hr("Extend 10")
+        self.assertIn("resent the menu prompt to 2", reply)
+        self.assertEqual({call.args[0] for call in self.templates.await_args_list}, {"eve", "lee"})
+        self.assertIn("Yam", logic.handle_staff_reply("ama", "Ama", "2"))
+        self.assertEqual(db.get_order(day, "ama")["lines"][0]["item_id"], 2)

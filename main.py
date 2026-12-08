@@ -82,6 +82,52 @@ def extract_messages(data):
     return out
 
 
+async def _deliver_menu_prompt(day, phone, name):
+    result = await wa.send_template(phone, TEMPLATE_ID, [name or "there"])
+    status = getattr(result, "status_code", None)
+    if isinstance(status, int) and not 200 <= status < 300:
+        return False
+    await run_in_threadpool(db.set_flag, f"menu_recipient:{day}:{phone}", name or "")
+    return True
+
+
+async def _update_cutoff_and_notify(day, update, *args, **kwargs):
+    before = await run_in_threadpool(logic.get_close, day)
+    reply = await run_in_threadpool(update, *args, **kwargs)
+    after = await run_in_threadpool(logic.get_close, day)
+    if after is None or (before is not None and after <= before):
+        return reply
+    if await run_in_threadpool(db.get_flag, f"broadcast_paused:{day}"):
+        return reply + " Menu notifications are paused."
+    recipients = await run_in_threadpool(db.menu_recipients, day)
+    if not recipients and await run_in_threadpool(db.get_flag, f"broadcast_done:{day}"):
+        recipients = await run_in_threadpool(db.get_staff)
+    if not recipients:
+        if await run_in_threadpool(db.get_flag, f"targeted_sent:{day}"):
+            return reply + " This older targeted send has no saved recipient list. Tell me who should get the prompt."
+        return reply
+    orders = await run_in_threadpool(db.get_orders, day)
+    finished = {order["phone"] for order in orders if order["status"] in {"complete", "skipped"}}
+    recipients = [person for person in recipients if person["phone"] not in finished]
+    if not recipients:
+        return reply + " Everyone who received the menu already ordered or said they’re skipping."
+    if not TEMPLATE_ID:
+        return reply + " I couldn’t resend the menu prompt because the WhatsApp template is missing."
+    sent = 0
+    for person in recipients:
+        if await run_in_threadpool(db.get_flag, f"broadcast_paused:{day}"):
+            return reply + f" I resent the menu prompt to {sent} before notifications were paused."
+        try:
+            sent += await _deliver_menu_prompt(day, person["phone"], person["name"])
+        except Exception as exc:
+            print("EXTENSION PROMPT ERROR", type(exc).__name__)
+    failed = len(recipients) - sent
+    note = f" I resent the menu prompt to {sent}." if sent else ""
+    if failed:
+        note += f" WhatsApp delivery could not be confirmed for {failed}."
+    return reply + note
+
+
 async def broadcast_menu_prompt(day) -> str:
     if not await run_in_threadpool(db.get_menu, day):
         return "Save a menu first (Menu: ...), then reply Send."
@@ -94,7 +140,7 @@ async def broadcast_menu_prompt(day) -> str:
     for s in staff:
         if await run_in_threadpool(db.get_flag, f"broadcast_paused:{day}"):
             return "I stopped sending the menu. Messages already sent are still delivered."
-        await wa.send_template(s["phone"], TEMPLATE_ID, [s["name"] or "there"])
+        await _deliver_menu_prompt(day, s["phone"], s["name"])
         await asyncio.sleep(0.2)
     if await run_in_threadpool(db.get_flag, f"broadcast_paused:{day}"):
         return "I stopped sending the menu. Messages already sent are still delivered."
@@ -134,9 +180,8 @@ async def send_menu_to_one(day, recipient, admin_phone=""):
     sent, failed = [], []
     for phone, name in people.items():
         try:
-            result = await wa.send_template(phone, TEMPLATE_ID, [name if name != phone else "there"])
-            status = getattr(result, "status_code", None)
-            (failed if isinstance(status, int) and not 200 <= status < 300 else sent).append(name)
+            delivered = await _deliver_menu_prompt(day, phone, name if name != phone else "")
+            (sent if delivered else failed).append(name)
         except Exception:
             failed.append(name)
     failure = f" WhatsApp delivery could not be confirmed for {', '.join(failed)}." if failed else ""
@@ -268,7 +313,7 @@ async def _handle_hr_command(text, phone, conversational=False):
             return await run_in_threadpool(logic.build_summary, day)
         if action == "send":
             return await _send_hr_menu(day, phone, conversational)
-        return await run_in_threadpool(logic.extend_orders, int(action.split()[1]), day)
+        return await _update_cutoff_and_notify(day, logic.extend_orders, int(action.split()[1]), day)
 
     if conversational and text.lower().startswith("remove ") and await run_in_threadpool(logic.is_hr_command, text):
         return await run_in_threadpool(hr.request_removal, phone, text[7:].strip())
@@ -509,10 +554,10 @@ async def _handle_conversational_hr(text, phone):
     if action == "summary":
         return await run_in_threadpool(logic.build_summary, day)
     if action == "extend":
-        return await run_in_threadpool(logic.extend_orders, args["minutes"], day)
+        return await _update_cutoff_and_notify(day, logic.extend_orders, args["minutes"], day)
     if action == "close_now":
         return await run_in_threadpool(hr.cutoff_confirmation, phone, day)
-    return await run_in_threadpool(hr.set_cutoff, phone, day, **args)
+    return await _update_cutoff_and_notify(day, hr.set_cutoff, phone, day, **args)
 
 
 @app.get("/webhook")
