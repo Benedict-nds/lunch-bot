@@ -127,6 +127,11 @@ async def maybe_send_early_summary(day):
 
 async def handle_hr(text: str, phone: str = ""):
     """Return None when HR is placing an order through the staff flow."""
+    if hr.asks_for_staff_list(text):
+        reply = await run_in_threadpool(logic.staff_command, "Staff")
+        if CONVERSATIONAL:
+            await run_in_threadpool(hr.remember, phone, text, reply)
+        return reply
     if not CONVERSATIONAL:
         return await _handle_hr_command(text, phone)
     reply = await _handle_conversational_hr(text.strip(), phone)
@@ -162,7 +167,7 @@ async def _handle_hr_command(text, phone, conversational=False):
             return await _send_hr_menu(day, phone, conversational)
         return await run_in_threadpool(logic.extend_orders, int(action.split()[1]), day)
 
-    if conversational and text.lower().startswith("remove "):
+    if conversational and text.lower().startswith("remove ") and await run_in_threadpool(logic.is_hr_command, text):
         return await run_in_threadpool(hr.request_removal, phone, text[7:].strip())
     if await run_in_threadpool(logic.is_hr_command, text) and not text.lower().startswith("menu"):
         return await run_in_threadpool(logic.staff_command, text)
@@ -190,13 +195,21 @@ async def _handle_conversational_hr(text, phone):
     if await run_in_threadpool(logic.is_simple_staff_reply, phone, text):
         return None
 
-    action, args = await run_in_threadpool(hr.interpret, phone, text)
+    pending = await run_in_threadpool(hr.state, phone)
+    date_reply = logic.date_answer(text)
+    if date_reply and pending.get("request") and logic.seconds_since(pending["asked_at"]) < 86400:
+        action, args = pending["request"]
+        args = {**args, "day": date_reply}
+    else:
+        action, args = await run_in_threadpool(hr.interpret, phone, text)
     if action is None:
         return hr.HELP
     if action == "order":
         return None
     if action == "clarify":
         return hr.redact(args["question"])
+    if action == "other":
+        return "I can help with lunch menus, orders, closing times, and staff."
     if action == "save_menu":
         return await run_in_threadpool(
             logic.save_hr_menu, phone, args.get("menu_text"), args.get("date_hint"), True
@@ -214,9 +227,15 @@ async def _handle_conversational_hr(text, phone):
 
     day = await run_in_threadpool(hr.target_day, phone, args.pop("day", None))
     if not day:
-        return "Which lunch date did you mean? I couldn't find that menu."
+        available = await run_in_threadpool(logic.open_days)
+        if not available:
+            return "There is no open menu. Send me the dishes and tell me which lunch date they're for."
+        await run_in_threadpool(hr.set_state, phone, {**pending, "request": [action, args], "asked_at": logic._ts()})
+        options = " or ".join(logic.format_day(value) for value in reversed(available))
+        return f"Which lunch date did you mean? {options}."
     if not await run_in_threadpool(db.get_menu, day):
         return f"No menu is saved for {logic.format_day(day)}. Please send the dishes first."
+    await run_in_threadpool(hr.set_state, phone, {"day": day})
     if action == "send_menu":
         return await _send_hr_menu(day, phone, True)
     if action == "summary":
@@ -268,7 +287,12 @@ async def receive(request: Request, secret: Optional[str] = Query(None)):
                 print("REPLY ERROR", type(exc).__name__)
             continue
         try:
-            reply = await handle_hr(text, sender) if sender in HR_NUMBERS else None
+            if sender in HR_NUMBERS:
+                reply = await handle_hr(text, sender)
+            elif hr.asks_for_staff_list(text):
+                reply = "Only HR can view the staff list. I can help with your lunch order."
+            else:
+                reply = None
             if reply is None:
                 ordering = True  # HR can order lunch too: anything that is not an exact command
                 if sender not in HR_NUMBERS:

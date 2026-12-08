@@ -56,6 +56,12 @@ def split_day(text):
     return (match[1] or "", match[2]) if match else (text, None)
 
 
+def date_answer(text):
+    prefix = r"(?:(?:it(?:'s| is)\s+)?(?:for|on)|use|make it|go with|the one for)\s+"
+    candidate = re.sub(rf"^{prefix}", "", text.strip(), flags=re.I)
+    return candidate.rstrip(".!?") if re.fullmatch(rf"(?:{DATE_HINT})[.!]?", candidate, re.I) else None
+
+
 def format_day(day):
     value = date.fromisoformat(day)
     return f"{value:%A} {value.day} {value:%b %Y}"
@@ -83,6 +89,8 @@ def resolve_order_day(phone, text):
     key = f"route:{phone}"
     pending = db.get_flag(key)
     body, hint = split_day(text)
+    if pending and (answer := date_answer(text)):
+        body, hint = "", answer
     days = db.menu_days()
     available = open_days()
     if hint:
@@ -101,7 +109,12 @@ def resolve_order_day(phone, text):
         dates = " or ".join(format_day(day) for day in reversed(available))
         return None, "", f"Which menu is this for? {dates}."
     db.set_flag(key, "")
-    return (available[0] if available else latest_menu_day()), text, None
+    if available:
+        return available[0], text, None
+    # History is still available when named explicitly. A greeting should not
+    # implicitly select an archived lunch just because it was saved most recently.
+    current = today()
+    return (current if current in days else None), text, None
 
 
 # order window: orders close WINDOW_MIN minutes after HR sends the menu to staff 
@@ -133,8 +146,12 @@ def get_close(day=None):
 
 
 def orders_closed(day=None):
-    c = get_close(day)
-    return c is not None and _ts() >= c
+    day = day or today()
+    cutoff = get_close(day)
+    if cutoff is None:
+        # Legacy menus and drafts can lack a cutoff. They expire after their lunch date.
+        return day < today()
+    return _ts() >= cutoff
 
 
 def _close_note(day=None):
@@ -219,6 +236,8 @@ def save_hr_menu(phone, raw, hint, conversational=False):
     state = json.loads(db.get_flag(key) or "{}")
     if not raw:
         raw = state.get("raw")
+    if raw:
+        raw = _copied_menu_dishes(raw)
     if not raw or not ai.dish_lines(raw):
         return "Please paste the dishes for this menu."
     if state.get("replace"):
@@ -250,15 +269,31 @@ def _save_hr_menu(phone, raw, day, replace=False, conversational=False):
     return f"{saved} Reply Send to message staff and start the {WINDOW_MIN}-minute order window."
 
 
+def _copied_menu_dishes(raw):
+    lines = [
+        line.strip() for line in raw.splitlines()
+        if line.strip() and not re.match(
+            r"^\s*(?:\(protein:|reply with |orders close |popular so far:)", line, re.I
+        )
+    ]
+    return "\n".join(re.sub(r"^\d+\.\s+(?:option\s+\d+:\s*)?", "", line, flags=re.I)
+                     for line in lines)
+
+
 def handle_hr_menu(phone, text, conversational=False):
     """Handle date and replacement follow-ups for a specific HR sender."""
     key = f"hr_menu:{phone}"
     state = json.loads(db.get_flag(key) or "{}")
     head, _, rest = text.strip().partition("\n")
     match = re.fullmatch(r"menu(?:\s+(?:(?:for|on)\s+)?([^:]+?))?\s*(?::(.*))?", head, re.I)
+    dated_heading = re.fullmatch(r"(today|tomorrow)['’]?s menu\s*:\s*(.*)", head, re.I)
+    if dated_heading:
+        hint, first_dish = dated_heading.groups()
+        raw = "\n".join((first_dish, rest))
+        return save_hr_menu(phone, raw, hint, conversational)
     if match and (":" in head or rest):
         hint, first_dish = match.groups()
-        raw = "\n".join(part for part in (first_dish or "", rest) if part).strip()
+        raw = "\n".join((first_dish or "", rest)).strip()
         if not raw:
             return "Paste the dishes after Menu:"
         return save_hr_menu(phone, raw, hint, conversational)
@@ -266,13 +301,7 @@ def handle_hr_menu(phone, text, conversational=False):
         if text.strip().lower() == "no":
             db.set_flag(key, "")
             return "Menu setup cancelled."
-        _, hint = split_day(text)
-        if not hint:
-            hint = re.sub(
-                r"^(?:(?:it(?:'s| is)\s+)?(?:for|on)|use|make it|go with)\s+",
-                "", text.strip(), flags=re.I,
-            ).rstrip(".!?")
-        day = resolve_lunch_date(hint, _now())
+        day = resolve_lunch_date(date_answer(text), _now())
         if day:
             return _save_hr_menu(phone, state["raw"], day, conversational=conversational)
         if not conversational:
@@ -413,7 +442,9 @@ def handle_staff_reply(phone, name, text, day=None, parse_order=None):
     if not menu:
         return "No menu has been posted yet. Please check back soon."
     if orders_closed(day):
-        return f"Orders{date_phrase} closed {format_cutoff(get_close(day))}. Please speak to HR."
+        cutoff = get_close(day)
+        when = f" {format_cutoff(cutoff)}" if cutoff is not None else ""
+        return f"Orders{date_phrase} closed{when}. Please speak to HR."
 
     items = menu["items"]
     by_id = {i["id"]: i for i in items}
