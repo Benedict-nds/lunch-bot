@@ -89,6 +89,7 @@ def save_menu(day, raw, items, replace=False):
         for flag in ("close_at", "close_minutes", "targeted_sent", "broadcast_done", "broadcast_at", "broadcast_paused", "summary_sent",
                      "early_sent", "reminder_sent", "confirm_replace"):
             execute("DELETE FROM meta WHERE key=?", (f"{flag}:{day}",))
+        execute("DELETE FROM meta WHERE key LIKE ?", (f"menu_recipient:{day}:%",))
         execute(
             """INSERT INTO meta (key, value) VALUES (?,?)
                ON CONFLICT (key) DO UPDATE SET value=excluded.value""",
@@ -221,3 +222,9 @@ def reserve_model_call(phone, now):
         if run("UPDATE meta SET value=? WHERE key=? AND value=?",
                   (json.dumps([*calls, now]), key, previous), "rowcount"):
             return True
+
+
+def menu_recipients(day):
+    prefix = f"menu_recipient:{day}:"
+    rows = run("SELECT key, value FROM meta WHERE key LIKE ? ORDER BY key", (prefix + "%",), "all")
+    return [{"phone": row["key"][len(prefix):], "name": row["value"]} for row in rows]
