@@ -221,6 +221,13 @@ async def _handle_hr_command(text, phone, conversational=False):
     command = await run_in_threadpool(logic.hr_day_command, shortcut)
     if command:
         action, hint = command.groups()
+        if action.lower() == "send":
+            draft = await run_in_threadpool(db.get_flag, f"hr_menu:{phone}")
+            draft = json.loads(draft or "{}")
+            if draft.get("needs_recipient"):
+                return "I have the new dishes. Who should get this menu?"
+            if draft.get("raw"):
+                return "Which day is the new menu for? I’ll use those dishes for this send."
         day = await run_in_threadpool(logic.latest_menu_day)
         if conversational and action.lower() == "send" and not hint:
             pending = await run_in_threadpool(hr.state, phone)
@@ -265,12 +272,40 @@ def _restricted_audience(text):
     ))
 
 
+async def _hold_menu_delivery(text, phone):
+    """Bind newly supplied dishes to their delivery request before selecting any existing menu."""
+    heading = re.search(
+        rf"\b(?:(today|tomorrow)['’]s\s+)?(?:menu|dishes)(?:\s+(?:for|on)\s+({logic.DATE_HINT}))?\s*:",
+        text, re.I,
+    )
+    if not heading:
+        return None
+    request = text[:heading.start()].strip(" \t\n-–—:,.!?")
+    if not re.search(r"\b(?:send|forward|share|deliver|broadcast)\b", request, re.I):
+        return None
+    dishes = text[heading.end():].strip()
+    if not dishes:
+        return "Please paste the dishes for the new menu."
+    hint = heading[1] or heading[2]
+    request, request_day = logic.split_day(request)
+    hint = hint or request_day
+    target = re.search(r"\b(?:to|with)\s+(.+?)\s*(?:\bonly)?$", request, re.I)
+    recipient = target[1].strip(" .,!?") if target else ""
+    recipient = re.sub(r"\s+only$", "", recipient, flags=re.I)
+    if recipient.casefold() in {"all", "everyone", "everybody", "staff", "the staff", "the team", "all staff"}:
+        return await run_in_threadpool(logic.save_hr_menu, phone, dishes, hint, True)
+    if recipient and (re.fullmatch(r"\+?\d[\d ().-]{8,}", recipient)
+                      or await run_in_threadpool(db.find_staff, recipient)):
+        return await run_in_threadpool(logic.save_hr_menu, phone, dishes, hint, True, recipient)
+    await run_in_threadpool(
+        db.set_flag, f"hr_menu:{phone}",
+        json.dumps({"raw": dishes, "needs_recipient": True, "date_hint": hint}),
+    )
+    return "I have the new dishes. Who should get this menu? A staff name or WhatsApp number works."
+
+
 async def _handle_conversational_hr(text, phone):
     lower = text.lower()
-    composite = re.fullmatch(
-        r"(?:send|forward) (?:this |the )?menu to ([^.!:\n]+?)(?: only)?[.!]\s*menu:\s*(.+)",
-        text, re.I | re.S,
-    )
     if _broadcast_stop(text):
         _, hint = logic.split_day(text)
         day = await run_in_threadpool(hr.target_day, phone, hint) if hint else None
@@ -288,8 +323,19 @@ async def _handle_conversational_hr(text, phone):
     if await run_in_threadpool(hr.waiting_for_confirmation, phone):
         return "Please reply Yes or No to confirm the pending change first."
 
-    if composite:
-        return await run_in_threadpool(logic.save_hr_menu, phone, composite[2], None, True, composite[1])
+    combined = await _hold_menu_delivery(text, phone)
+    if combined is not None:
+        return combined
+    draft = json.loads(await run_in_threadpool(db.get_flag, f"hr_menu:{phone}") or "{}")
+    if draft.get("needs_recipient") and lower != "no":
+        date = logic.date_answer(text)
+        if date:
+            await run_in_threadpool(db.set_flag, f"hr_menu:{phone}", json.dumps({**draft, "date_hint": date}))
+        elif re.fullmatch(r"\+?\d[\d ().-]{8,}", text) or await run_in_threadpool(db.find_staff, text):
+            return await run_in_threadpool(
+                logic.save_hr_menu, phone, draft["raw"], draft.get("date_hint"), True, text
+            )
+        return "I have the new dishes. Who should get this menu? A staff name or WhatsApp number works."
     known = await _handle_hr_command(text, phone, conversational=True)
     if known is not None:
         return known
@@ -302,6 +348,12 @@ async def _handle_conversational_hr(text, phone):
     )
     if not recipient_reply and await run_in_threadpool(logic.is_simple_staff_reply, phone, text):
         return None
+
+    draft = json.loads(await run_in_threadpool(db.get_flag, f"hr_menu:{phone}") or "{}")
+    if draft.get("recipient") and (
+        recipient_reply or text.casefold() == draft["recipient"].casefold()
+    ):
+        return "I have the recipient and the new dishes. Which day is this menu for?"
 
     date_reply = logic.date_answer(text)
     cutoff_reply = hr.cutoff_answer(text) if pending.get("awaiting") == "cutoff" else None
@@ -339,6 +391,8 @@ async def _handle_conversational_hr(text, phone):
         return await run_in_threadpool(
             logic.save_hr_menu, phone, args["menu_text"], args.get("day"), True, args["recipient"]
         )
+    if action in {"send_one", "send_menu"} and draft.get("raw"):
+        return "Which day is the new menu for? I’ll use those dishes for this send."
     if action == "save_menu":
         return await run_in_threadpool(
             logic.save_hr_menu, phone, args.get("menu_text"), args.get("date_hint"), True

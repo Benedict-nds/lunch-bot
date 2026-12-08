@@ -404,3 +404,34 @@ class LunchDateTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("Benedict only", await self.hr("Benedict"))
             self.templates.assert_awaited_once_with("233241234567", "1", ["Benedict"])
             self.assertEqual(interpret.call_count, 1)
+
+
+    async def test_draft_with_spacing_cannot_send_an_older_menu(self):
+        self.main.CONVERSATIONAL = True
+        db.upsert_staff("233241234567", "Benedict")
+        await self.hr("Menu today: Chicken wings")
+        with patch.object(ai, "interpret_hr", side_effect=TimeoutError):
+            self.assertIn("who", await self.hr("Are you able to send the menu to just one person?"))
+            self.assertIn("Which day", await self.hr("Send this menu to Benedict. Menu : 1. Angwamo"))
+            self.assertIn("Which day", await self.hr("Benedict"))
+            self.assertIn("Which day", await self.hr("Send"))
+            self.templates.assert_not_called()
+            self.assertIn("just to Benedict", await self.hr("Today"))
+            self.assertEqual(db.get_menu(logic.today())["raw"], "Angwamo")
+            self.assertIn("Benedict only", await self.hr("Send"))
+            self.templates.assert_awaited_once_with("233241234567", "1", ["Benedict"])
+
+    async def test_delivery_drafts_work_with_different_wording_and_missing_fields(self):
+        self.main.CONVERSATIONAL = True
+        db.upsert_staff("233241234567", "Benedict")
+        await self.hr("Menu today: Old dish")
+        with patch.object(ai, "interpret_hr", side_effect=TimeoutError) as interpret:
+            self.assertIn("Who should get", await self.hr("Please deliver this. Dishes: Fried rice"))
+            self.assertIn("Who should get", await self.hr("Tomorrow"))
+            self.assertIn("just to Benedict", await self.hr("Benedict"))
+            self.assertEqual(db.get_menu("2026-12-05")["raw"], "Fried rice")
+            self.assertIn("just to Benedict", await self.hr("Could you share this with Benedict only? Tomorrow’s menu: Jollof"))
+            self.assertEqual(db.get_menu("2026-12-05")["raw"], "Jollof")
+            self.assertEqual(db.get_menu(logic.today())["raw"], "Old dish")
+            self.templates.assert_not_called()
+            interpret.assert_not_called()
