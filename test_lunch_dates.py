@@ -435,3 +435,23 @@ class LunchDateTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(db.get_menu(logic.today())["raw"], "Old dish")
             self.templates.assert_not_called()
             interpret.assert_not_called()
+
+    async def test_surname_and_informal_cutoff_survive_menu_replacement(self):
+        import hr
+
+        self.main.CONVERSATIONAL = True
+        db.upsert_staff("233241234567", "Michael Tutu")
+        await self.hr("Menu today: Rice")
+        db.save_order(logic.today(), "ama", "Ama", [{"item_id": 1}], "", "complete")
+        with patch.object(ai, "interpret_hr", side_effect=TimeoutError) as interpret:
+            self.assertIn("Which day", await self.hr("Send this menu to Tutu only. Menu: 1. Angwamo"))
+            self.assertIn("clear 1 order", await self.hr("Today"))
+            self.assertIn("just to Tutu", await self.hr("Yes"))
+            self.assertIn("5 minutes", await self.hr("Set cut off to 5minutes"))
+            self.assertIn("09:05", await self.hr("Send"))
+            self.templates.assert_awaited_once_with("233241234567", "1", ["Michael Tutu"])
+            interpret.assert_not_called()
+        self.assertEqual(hr.cutoff_answer("Please change the cut-off to 2hrs"), {"minutes": 120})
+        self.assertEqual(hr.cutoff_answer("Close orders at 1:45pm"), {"time": "13:45"})
+        db.upsert_staff("233241234568", "Ama Tutu")
+        self.assertEqual(len(hr.find_recipient("Tutu")), 2)

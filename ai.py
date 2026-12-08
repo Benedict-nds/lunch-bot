@@ -43,6 +43,8 @@ Actions and fields:
   When answering a pending menu date question, omit menu_text so code uses the draft.
 - set_close: optional day (lunch date), and either minutes (positive integer) or
   time (24-hour HH:MM), with optional cutoff_day for an explicitly stated cutoff date.
+  Normalize informal spacing, abbreviations and phrasing (for example cut off,
+  cutoff, 5minutes or 5 mins). Use the pending menu date unless HR names another.
   "Send me the responses at 10:45" means set_close, not send_menu. A duration
   given before sending starts at Send, otherwise it starts now. For an ambiguous
   clock time, ask whether it is AM or PM when context does not resolve it.
