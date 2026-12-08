@@ -12,7 +12,7 @@ def _get_client():
     if _client is None:
         from openai import OpenAI  # reads OPENAI_API_KEY
 
-        _client = OpenAI()
+        _client = OpenAI(timeout=15.0, max_retries=1)
     return _client
 
 
@@ -180,7 +180,7 @@ def parse_order(items, existing, text):
 # def _get_client():
 #     global _client
 #     if _client is None:
-#         _client = OpenAI()  # reads OPENAI_API_KEY from .env
+#         _client = OpenAI(timeout=15.0, max_retries=1)  # reads OPENAI_API_KEY from .env
 
 #     return _client
 
@@ -221,7 +221,7 @@ def parse_order(items, existing, text):
 #     if _client is None:
 #         from openai import OpenAI  # reads OPENAI_API_KEY
 
-#         _client = OpenAI()
+#         _client = OpenAI(timeout=15.0, max_retries=1)
 #     return _client
 
 

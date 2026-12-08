@@ -22,7 +22,7 @@ def _connect():
 
 
 def run(sql, params=(), fetch=None):
-    """Run one statement. fetch: None, 'one' or 'all'."""
+    """Run one statement, optionally returning rows or the affected row count."""
     if PG:
         sql = sql.replace("?", "%s")
     conn = _connect()
@@ -34,6 +34,8 @@ def run(sql, params=(), fetch=None):
             result = cur.fetchone()
         elif fetch == "all":
             result = cur.fetchall()
+        elif fetch == "rowcount":
+            result = cur.rowcount
         conn.commit()
         return result
     finally:
@@ -57,12 +59,45 @@ def init():
 
 # ---- menus ----
 
-def save_menu(day, raw, items):
-    run(
-        """INSERT INTO menus (day, raw, items_json) VALUES (?,?,?)
-           ON CONFLICT (day) DO UPDATE SET raw=excluded.raw, items_json=excluded.items_json""",
-        (day, raw, json.dumps(items, ensure_ascii=False)),
-    )
+def save_menu(day, raw, items, replace=False):
+    """Save the menu and reset its ordering cycle in one transaction."""
+    conn = _connect()
+    placeholder = "%s" if PG else "?"
+    try:
+        cur = conn.cursor()
+
+        def execute(sql, params):
+            cur.execute(sql.replace("?", placeholder), params)
+
+        # Acquire the write lock before checking the order count.
+        execute("UPDATE menus SET raw=raw WHERE day=?", (day,))
+        execute("SELECT COUNT(*) AS n FROM orders WHERE day=?", (day,))
+        count = cur.fetchone()["n"]
+        if count and not replace:
+            return count
+        if count:
+            execute("DELETE FROM orders WHERE day=?", (day,))
+        execute(
+            """INSERT INTO menus (day, raw, items_json) VALUES (?,?,?)
+               ON CONFLICT (day) DO UPDATE SET raw=excluded.raw, items_json=excluded.items_json""",
+            (day, raw, json.dumps(items, ensure_ascii=False)),
+        )
+        for flag in ("close_at", "broadcast_done", "broadcast_at", "summary_sent",
+                     "early_sent", "reminder_sent", "confirm_replace"):
+            execute("DELETE FROM meta WHERE key=?", (f"{flag}:{day}",))
+        execute(
+            """INSERT INTO meta (key, value) VALUES (?,?)
+               ON CONFLICT (key) DO UPDATE SET value=excluded.value""",
+            ("latest_menu_day", day),
+        )
+        conn.commit()
+        return 0
+    finally:
+        conn.close()
+
+
+def menu_days():
+    return [r["day"] for r in run("SELECT day FROM menus ORDER BY day DESC", (), "all")]
 
 
 def get_menu(day):
@@ -159,3 +194,12 @@ def set_flag(key, value):
            ON CONFLICT (key) DO UPDATE SET value=excluded.value""",
         (key, value),
     )
+
+
+def claim_flag(key, value):
+    """Set a flag once, including across concurrent callers."""
+    return run(
+        """INSERT INTO meta (key, value) VALUES (?,?)
+           ON CONFLICT (key) DO UPDATE SET value=excluded.value WHERE meta.value=''""",
+        (key, value), "rowcount",
+    ) == 1

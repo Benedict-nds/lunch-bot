@@ -4,7 +4,6 @@ import hashlib
 import hmac
 import json
 import os
-import re
 from typing import Optional
 
 from dotenv import load_dotenv
@@ -79,10 +78,9 @@ def extract_messages(data):
     return out
 
 
-async def broadcast_menu_prompt() -> str:
-    day = logic.today()
+async def broadcast_menu_prompt(day) -> str:
     if not await run_in_threadpool(db.get_menu, day):
-        return "Send today's menu first (Menu: ...), then reply Send."
+        return "Save a menu first (Menu: ...), then reply Send."
     if not TEMPLATE_ID:
         return "The broadcast template isn't set up yet (TEMPLATE_ID). Staff can still text 'menu' to the bot."
     staff = await run_in_threadpool(db.get_staff)
@@ -92,56 +90,57 @@ async def broadcast_menu_prompt() -> str:
         await wa.send_template(s["phone"], TEMPLATE_ID, [s["name"] or "there"])
         await asyncio.sleep(0.2)
     close, first = await run_in_threadpool(logic.mark_broadcast, day)
-    when = logic.fmt_time(close)
+    when = logic.format_cutoff(close)
+    label = logic.format_day(day)
     if first:
-        return f"Menu prompt sent to {len(staff)} staff. Orders close at {when}."
-    return f"Menu prompt re-sent to {len(staff)} staff. Orders still close at {when}."
+        return f"Menu for {label} sent to {len(staff)} staff. Orders close {when} ({logic.WINDOW_MIN} minutes after Send)."
+    return f"Menu for {label} re-sent to {len(staff)} staff. Orders still close {when}."
 
 
 def _digest(text: str) -> str:
     return hashlib.sha1(text.encode("utf-8")).hexdigest()
 
 
-async def maybe_send_early_summary():
+async def maybe_send_early_summary(day):
     """As soon as everyone on the staff list has replied (before closing), send HR the summary once."""
-    day = logic.today()
     key = f"early_sent:{day}"
     if await run_in_threadpool(logic.orders_closed, day) or await run_in_threadpool(db.get_flag, key):
         return
     if not await run_in_threadpool(logic.all_replied, day):
         return
-    text = await run_in_threadpool(logic.build_summary)
-    await run_in_threadpool(db.set_flag, key, _digest(text))
+    text = await run_in_threadpool(logic.build_summary, day)
+    if not await run_in_threadpool(db.claim_flag, key, _digest(text)):
+        return
     close = await run_in_threadpool(logic.get_close, day)
-    until = f" until {logic.fmt_time(close)}" if close else ""
+    until = f" until {logic.format_cutoff(close)}" if close else ""
     for hr in HR_NUMBERS:
         await wa.send_text(hr, "Everyone has replied. Here is the summary:\n\n" + text
                            + f"\n\n(Staff can still change orders{until}.)")
 
 
-async def handle_hr(text: str) -> str:
-    lower = text.strip().lower()
-    first = next((l.strip() for l in lower.splitlines() if l.strip()), "")
-    if first.startswith("menu"):
-        raw = text.strip()[4:].lstrip(" :\n")
-        if not raw:
-            return "Send it like this:\nMenu: paste today's menu"
-        items = await run_in_threadpool(logic.set_menu, raw)
-        return ("Menu saved\n\n" + logic.format_menu(items)
-                + f"\n\nReply 'Send' to message all staff. Orders close {logic.WINDOW_MIN} minutes after you send it."
-                + "\nReply 'Summary' any time to see orders so far.")
-    if lower == "summary":
-        return await run_in_threadpool(logic.build_summary)
-    if lower == "send":
-        return await broadcast_menu_prompt()
-    m = re.match(r"^extend\s+(\d{1,3})$", lower)
-    if m:
-        return await run_in_threadpool(logic.extend_orders, int(m.group(1)))
-    reply = await run_in_threadpool(logic.staff_command, text)
-    if reply:
-        return reply
-    return ("Hi, Eunice, these are your commands:\n• Menu: menu text\n• Send (to broadcast to everyone)\n• Summary (to see everyone's order)\n"
-            "• Staff (to see staff list) \n• Add say Tutu 0241234567 (adds to staff list) \n• Remove say Godsway (removes from staff list) \n• Extend 5 (extends order window by 5 minutes)")
+async def handle_hr(text: str, phone: str = ""):
+    """Handle Phase 1 commands. Return None when HR is placing a staff order."""
+    text = text.strip()
+    command = await run_in_threadpool(logic.hr_day_command, text)
+    if command:
+        action, hint = command.groups()
+        day = await run_in_threadpool(logic.latest_menu_day)
+        if hint:
+            day = logic.resolve_lunch_date(hint, logic._now(), allow_past=True)
+            if not day:
+                return "Which lunch date did you mean? Use today, tomorrow, a weekday, or a future date."
+        if not day:
+            return "Save a menu first."
+        action = action.lower()
+        if action == "summary":
+            return await run_in_threadpool(logic.build_summary, day)
+        if action == "send":
+            return await broadcast_menu_prompt(day)
+        return await run_in_threadpool(logic.extend_orders, int(action.split()[1]), day)
+
+    if await run_in_threadpool(logic.is_hr_command, text) and not text.lower().startswith("menu"):
+        return await run_in_threadpool(logic.staff_command, text)
+    return await run_in_threadpool(logic.handle_hr_menu, phone, text)
 
 
 @app.get("/webhook")
@@ -177,13 +176,15 @@ async def receive(request: Request, secret: Optional[str] = Query(None)):
         ordering = False
         sender = wa.normalize_phone(sender)
         if not text:
-            await wa.send_text(sender, "Sorry, I can only read text messages. Please type your order.")
+            try:
+                await wa.send_text(sender, "Sorry, I can only read text messages. Please type your order.")
+            except Exception as exc:
+                print("REPLY ERROR", type(exc).__name__)
             continue
         print(f"IN  {profile_name} ({sender}): {text}")
         try:
-            if sender in HR_NUMBERS and await run_in_threadpool(logic.is_hr_command, text):
-                reply = await handle_hr(text)
-            else:
+            reply = await handle_hr(text, sender) if sender in HR_NUMBERS else None
+            if reply is None:
                 ordering = True  # HR can order lunch too: anything that is not an exact command
                 if sender not in HR_NUMBERS:
                     await run_in_threadpool(db.ensure_staff, sender, profile_name or sender)
@@ -192,21 +193,25 @@ async def receive(request: Request, secret: Optional[str] = Query(None)):
         except Exception as e:  # never let one bad message crash the webhook
             print("ERROR", repr(e))
             reply = "Erm, something went wrong on my side. Please try again or tell HR."
-        await wa.send_text(sender, reply)
+        try:
+            await wa.send_text(sender, reply)
+        except Exception as exc:
+            print("REPLY ERROR", type(exc).__name__)
         if ordering:
             try:
-                await maybe_send_early_summary()
+                for day in await run_in_threadpool(logic.active_days):
+                    await maybe_send_early_summary(day)
             except Exception as e:
                 print("EARLY SUMMARY ERROR", repr(e))
 
     return {"status": "ok"}  # always answer 200 quickly or the provider retries
 
-async def maybe_send_reminders():
+async def maybe_send_reminders(day):
     """Once per day, shortly before closing, resend the menu prompt to staff who haven't ordered."""
-    day = logic.today()
     if not TEMPLATE_ID or not await run_in_threadpool(logic.reminder_due, day):
         return
-    await run_in_threadpool(db.set_flag, f"reminder_sent:{day}", "1")  # set first: never send twice
+    if not await run_in_threadpool(db.claim_flag, f"reminder_sent:{day}", "1"):
+        return
     todo = await run_in_threadpool(logic.outstanding_staff, day)
     for s in todo:
         await wa.send_template(s["phone"], TEMPLATE_ID, [s["name"] or "there"])
@@ -216,27 +221,28 @@ async def maybe_send_reminders():
         names = ", ".join(sorted(s["name"] or s["phone"] for s in todo))
         for hr in HR_NUMBERS:
             await wa.send_text(hr, f"Reminder sent to {len(todo)} staff who haven't ordered or declined yet: {names}. "
-                                   f"Orders close at {logic.fmt_time(close)}.")
+                                   f"Orders for {logic.format_day(day)} close {logic.format_cutoff(close)}.")
 
-async def maybe_send_cutoff_summary():
+async def maybe_send_cutoff_summary(day):
     """When orders close, push the summary to HR (once per closing time)."""
-    day = logic.today()
     key = f"summary_sent:{day}"
     close = await run_in_threadpool(logic.get_close, day)
-    if not close or logic.seconds_since(close) < 0 or logic.seconds_since(close) > 3 * 3600:
+    if not close or logic.seconds_since(close) < 0:
         return
     if await run_in_threadpool(db.get_flag, key) or not await run_in_threadpool(db.get_menu, day):
         return
-    await run_in_threadpool(db.set_flag, key, "1")
-    text = await run_in_threadpool(logic.build_summary)
+    if not await run_in_threadpool(db.claim_flag, key, "1"):
+        return
+    text = await run_in_threadpool(logic.build_summary, day)
     early = await run_in_threadpool(db.get_flag, f"early_sent:{day}")
-    when = logic.fmt_time(close)
+    when = logic.format_cutoff(close)
+    label = logic.format_day(day)
     if early and early == _digest(text):
-        text = f"Orders closed at {when}. No changes since the earlier summary, so that one is final."
+        text = f"Orders for {label} closed {when}. No changes since the earlier summary, so that one is final."
     elif early:
-        text = f"Orders closed at {when}. FINAL summary (some orders changed since the earlier one):\n\n" + text
+        text = f"Orders for {label} closed {when}. FINAL summary (some orders changed since the earlier one):\n\n" + text
     else:
-        text = f"Orders closed at {when}. Final summary:\n\n" + text
+        text = f"Orders for {label} closed {when}. Final summary:\n\n" + text
     for hr in HR_NUMBERS:
         await wa.send_text(hr, text)
 
@@ -245,8 +251,10 @@ async def summary_scheduler():
     while True:
         await asyncio.sleep(30)
         try:
-            await maybe_send_reminders()
-            await maybe_send_cutoff_summary()
+            for day in await run_in_threadpool(logic.active_days):
+                await maybe_send_early_summary(day)
+                await maybe_send_reminders(day)
+                await maybe_send_cutoff_summary(day)
         except Exception as e:
             print("SCHEDULER ERROR", repr(e))
 
