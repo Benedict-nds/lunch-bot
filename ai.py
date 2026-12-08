@@ -48,12 +48,16 @@ Actions and fields:
   clock time, ask whether it is AM or PM when context does not resolve it.
 - send_menu: optional day. This messages the whole staff list. Choose it only for
   an actual send request with no named or restricted audience.
-- send_one: recipient (one name or phone), optional day. For a single-person send.
+- send_one: recipient (one name or phone), optional day, optional menu_text.
+  When HR supplies both an audience and dishes, include both in this action.
+  A bare name or phone answering a recipient question is that recipient.
   "Can you send a menu to just one person?" is a capability question, so use
   send_one_info instead. No send occurs. A missing recipient also uses send_one_info.
 - stop_sending: optional day. "Cancel, don't send anymore to everybody" pauses
   staff messages. It never cancels a personal order.
-- close_now, summary: optional day (lunch date).
+- close_now, summary: optional day (lunch date). "Send summary" means reply to HR
+  with the current summary. It neither closes ordering nor sends the menu.
+- closing_time: optional day. A question about the current cutoff is read-only.
 - chat: reply, one or two friendly sentences for greetings, thanks, or help.
   Never claim an operation happened or invent menu facts, times, or people.
 - extend: minutes (positive integer), optional day (lunch date).

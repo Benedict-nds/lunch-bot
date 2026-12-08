@@ -86,7 +86,7 @@ def save_menu(day, raw, items, replace=False):
                ON CONFLICT (day) DO UPDATE SET raw=excluded.raw, items_json=excluded.items_json""",
             (day, raw, json.dumps(items, ensure_ascii=False)),
         )
-        for flag in ("close_at", "close_minutes", "broadcast_done", "broadcast_at", "broadcast_paused", "summary_sent",
+        for flag in ("close_at", "close_minutes", "targeted_sent", "broadcast_done", "broadcast_at", "broadcast_paused", "summary_sent",
                      "early_sent", "reminder_sent", "confirm_replace"):
             execute("DELETE FROM meta WHERE key=?", (f"{flag}:{day}",))
         execute(

@@ -11,7 +11,7 @@ from hr import redact
 
 QUESTIONS = {
     "my_order": {"what did i choose", "what did i order", "what's my order", "my order"},
-    "closing_time": {"when do orders close", "what time do orders close", "closing time"},
+    "closing_time": {"when do orders close", "what time do orders close", "what time is the cutoff", "whats the cutoff", "what's the cutoff", "closing time", "cutoff"},
     "popular": {"what's popular", "what is popular", "popular"},
 }
 ACTIONS = {*QUESTIONS, "order", "change", "cancel", "skip", "show_menu", "chat", "other"}
@@ -109,7 +109,10 @@ def answer(phone, day, action):
     if action == "closing_time":
         close = logic.get_close(day)
         if close is None:
-            return f"HR hasn't started the order window for {label}."
+            minutes = db.get_flag(f"close_minutes:{day}")
+            if minutes and not logic.orders_closed(day):
+                return f"Orders for {label} will close {minutes} minutes after the menu is sent."
+            return f"No cutoff has been set for {label}."
         verb = "closed" if logic.orders_closed(day) else "close"
         return f"Orders for {label} {verb} {logic.format_cutoff(close)}."
     if action == "show_menu":
