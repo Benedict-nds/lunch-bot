@@ -109,28 +109,44 @@ async def broadcast_menu_prompt(day) -> str:
     return f"Menu for {label} re-sent to {len(staff)} staff. Orders still close {when}."
 
 
-async def send_menu_to_one(day, recipient):
+async def send_menu_to_one(day, recipient, admin_phone=""):
     if not TEMPLATE_ID:
         return "The WhatsApp menu template isn't configured yet."
     if logic.orders_closed(day):
         return f"Orders for {logic.format_day(day)} are closed. Reopen them before sending the menu."
-    if re.fullmatch(r"\+?\d[\d ().-]*", recipient):
-        phone = wa.normalize_phone(recipient)
-        if not re.fullmatch(r"[1-9]\d{10,14}", phone):
-            return "Could you send one complete WhatsApp number, including the country code?"
-        name = await run_in_threadpool(db.staff_name, phone)
-    else:
-        matches = await run_in_threadpool(hr.find_recipient, recipient)
-        if len(matches) > 1:
-            names = " or ".join(person["name"] for person in matches)
-            return f"I found more than one match: {names}. Which person should get the menu?"
-        if not matches:
-            return f"I couldn’t find {recipient} on the staff list. What’s their WhatsApp number?"
-        phone, name = matches[0]["phone"], matches[0]["name"]
-    result = await wa.send_template(phone, TEMPLATE_ID, [name or "there"])
-    status = getattr(result, "status_code", None)
-    if isinstance(status, int) and not 200 <= status < 300:
-        return "WhatsApp didn't accept the menu message. Please try again."
+    entries = hr.recipient_entries(recipient)
+    people, unresolved = await run_in_threadpool(hr.resolve_recipients, entries)
+    if not entries:
+        return hr.SINGLE_SEND_HELP
+    if unresolved:
+        index, matches = unresolved[0]
+        pending = await run_in_threadpool(hr.state, admin_phone)
+        await run_in_threadpool(hr.set_state, admin_phone, {
+            **pending, "recipient_request": {"day": day, "entries": entries, "index": index,
+                                               "asked_at": logic._ts()},
+        })
+        if matches:
+            return f"Which {entries[index]} did you mean: {' or '.join(matches)}?"
+        return f"I couldn’t find {entries[index]}. What’s their WhatsApp number or full staff name?"
+    pending = await run_in_threadpool(hr.state, admin_phone)
+    if pending.pop("recipient_request", None):
+        await run_in_threadpool(hr.set_state, admin_phone, pending)
+    sent, failed = [], []
+    for phone, name in people.items():
+        try:
+            result = await wa.send_template(phone, TEMPLATE_ID, [name if name != phone else "there"])
+            status = getattr(result, "status_code", None)
+            (failed if isinstance(status, int) and not 200 <= status < 300 else sent).append(name)
+        except Exception:
+            failed.append(name)
+    failure = f" WhatsApp delivery could not be confirmed for {', '.join(failed)}." if failed else ""
+    if not sent:
+        return failure.strip()
+    if not failed:
+        current = await run_in_threadpool(hr.state, admin_phone)
+        if current.get("day") == day and current.get("recipient"):
+            current.pop("recipient")
+            await run_in_threadpool(hr.set_state, admin_phone, current)
     await run_in_threadpool(db.set_flag, f"targeted_sent:{day}", "1")
     cutoff = await run_in_threadpool(logic.get_close, day)
     minutes = await run_in_threadpool(db.get_flag, f"close_minutes:{day}")
@@ -138,17 +154,18 @@ async def send_menu_to_one(day, recipient):
         cutoff = logic._ts() + int(minutes) * 60
         await run_in_threadpool(logic.update_cutoff, day, cutoff)
     note = f" Orders close {logic.format_cutoff(cutoff)}." if cutoff is not None else " No cutoff has been set."
-    return f"I sent the menu prompt for {logic.format_day(day)} to {name or phone} only." + note
+    return f"I sent the menu prompt for {logic.format_day(day)} to {', '.join(sent)} only." + note + failure
 
 
 async def pause_menu_sends(phone, day=None):
     days = [day] if day else await run_in_threadpool(logic.open_days)
     pending = await run_in_threadpool(hr.state, phone)
-    if pending.get("recipient") or pending.get("awaiting_recipient") or pending.get("request", [None])[0] in {"send_one", "send_menu"}:
+    if pending.get("recipient_request") or pending.get("recipient") or pending.get("awaiting_recipient") or pending.get("request", [None])[0] in {"send_one", "send_menu"}:
         pending.pop("request", None)
         pending.pop("asked_at", None)
         pending.pop("awaiting_recipient", None)
         pending.pop("recipient", None)
+        pending.pop("recipient_request", None)
         await run_in_threadpool(hr.set_state, phone, pending)
     for value in days:
         await run_in_threadpool(db.set_flag, f"broadcast_paused:{value}", "1")
@@ -209,7 +226,7 @@ async def _send_hr_menu(day, phone, conversational):
     if conversational:
         pending = await run_in_threadpool(hr.state, phone)
         if pending.get("day") == day and pending.get("recipient"):
-            return await send_menu_to_one(day, pending["recipient"])
+            return await send_menu_to_one(day, pending["recipient"], phone)
     reply = await broadcast_menu_prompt(day)
     if conversational and await run_in_threadpool(db.get_flag, f"broadcast_done:{day}"):
         pending = await run_in_threadpool(hr.state, phone)
@@ -221,6 +238,8 @@ async def _send_hr_menu(day, phone, conversational):
 async def _handle_hr_command(text, phone, conversational=False):
     text = text.strip()
     shortcut = re.sub(r"^(?:send|show)(?: me)? (?:the )?summary\b", "summary", text, flags=re.I)
+    if re.fullmatch(r"(?:please )?send (?:the )?menu[.!]?", shortcut, re.I):
+        shortcut = "send"
     command = await run_in_threadpool(logic.hr_day_command, shortcut)
     if command:
         action, hint = command.groups()
@@ -265,7 +284,7 @@ def _broadcast_stop(text):
 
 
 def _restricted_audience(text):
-    if not re.search(r"\b(?:send|forward|share|broadcast)\b", text, re.I):
+    if not re.search(r"\b(?:send|forward|share|broadcast|deliver)\b", text, re.I):
         return False
     if re.search(r"\b(?:only|just|one person|single recipient)\b|\d{7,}", text, re.I):
         return True
@@ -273,6 +292,14 @@ def _restricted_audience(text):
     return bool(target and not re.match(
         r"(?:all|everyone|everybody|staff|the staff|the team)\b", target[1], re.I
     ))
+
+
+async def _staff_lookup(name):
+    matches = await run_in_threadpool(hr.find_recipient, name)
+    if not matches:
+        return f"I couldn’t find {name} on the staff list."
+    names = ", ".join(person["name"] for person in matches)
+    return f"Yes, {names} {'is' if len(matches) == 1 else 'are'} on the staff list."
 
 
 async def _hold_menu_delivery(text, phone):
@@ -294,15 +321,21 @@ async def _hold_menu_delivery(text, phone):
     hint = hint or request_day
     target = re.search(r"\b(?:to|with)\s+(.+?)\s*(?:\bonly)?$", request, re.I)
     recipient = target[1].strip(" .,!?") if target else ""
-    recipient = re.sub(r"\s+only$", "", recipient, flags=re.I)
-    if recipient.casefold() in {"all", "everyone", "everybody", "staff", "the staff", "the team", "all staff"}:
+    recipient = re.sub(r"^only\s+|\s+only$", "", recipient, flags=re.I)
+    if re.fullmatch(r"(?:just\s+)?(?:one person|a single person|a few people|some people)", recipient, re.I):
+        recipient = ""
+    if (not recipient and not _restricted_audience(request)) or recipient.casefold() in {"all", "everyone", "everybody", "staff", "the staff", "the team", "all staff"}:
         return await run_in_threadpool(logic.save_hr_menu, phone, dishes, hint, True)
-    if recipient and (re.fullmatch(r"\+?\d[\d ().-]{8,}", recipient)
-                      or len(await run_in_threadpool(hr.find_recipient, recipient)) == 1):
-        return await run_in_threadpool(logic.save_hr_menu, phone, dishes, hint, True, recipient)
+    entries, unresolved = [], []
+    if recipient:
+        entries = hr.recipient_entries(recipient)
+        _, unresolved = await run_in_threadpool(hr.resolve_recipients, entries)
+        if entries and not unresolved:
+            return await run_in_threadpool(logic.save_hr_menu, phone, dishes, hint, True, recipient)
     await run_in_threadpool(
         db.set_flag, f"hr_menu:{phone}",
-        json.dumps({"raw": dishes, "needs_recipient": True, "date_hint": hint}),
+        json.dumps({"raw": dishes, "needs_recipient": True, "date_hint": hint,
+                    "entries": entries, "recipient_index": unresolved[0][0] if unresolved else None}),
     )
     if recipient:
         matches = await run_in_threadpool(hr.find_recipient, recipient)
@@ -340,21 +373,45 @@ async def _handle_conversational_hr(text, phone):
         date = logic.date_answer(text)
         if date:
             await run_in_threadpool(db.set_flag, f"hr_menu:{phone}", json.dumps({**draft, "date_hint": date}))
-        elif re.fullmatch(r"\+?\d[\d ().-]{8,}", text) or len(await run_in_threadpool(hr.find_recipient, text)) == 1:
-            return await run_in_threadpool(
-                logic.save_hr_menu, phone, draft["raw"], draft.get("date_hint"), True, text
-            )
+        else:
+            entries = hr.recipient_entries(text)
+            _, unresolved = await run_in_threadpool(hr.resolve_recipients, entries)
+            if entries and not unresolved:
+                if len(entries) == 1 and draft.get("recipient_index") is not None:
+                    entries = list(draft["entries"])
+                    entries[draft["recipient_index"]] = text
+                _, unresolved = await run_in_threadpool(hr.resolve_recipients, entries)
+                if not unresolved:
+                    return await run_in_threadpool(
+                        logic.save_hr_menu, phone, draft["raw"], draft.get("date_hint"),
+                        True, ", ".join(entries)
+                    )
+                await run_in_threadpool(db.set_flag, f"hr_menu:{phone}", json.dumps({
+                    **draft, "entries": entries, "recipient_index": unresolved[0][0],
+                }))
+                return f"Who did you mean by {entries[unresolved[0][0]]}?"
         return "I have the new dishes. Who should get this menu? A staff name or WhatsApp number works."
     known = await _handle_hr_command(text, phone, conversational=True)
     if known is not None:
         return known
     pending = await run_in_threadpool(hr.state, phone)
-    recipient_reply = (
-        pending.get("awaiting_recipient") is not None
-        and logic.seconds_since(pending["awaiting_recipient"]) < 86400
-        and (re.fullmatch(r"\+?\d[\d ().-]{8,}", text)
-             or await run_in_threadpool(hr.find_recipient, text))
-    )
+    repair = pending.get("recipient_request")
+    if repair and logic.seconds_since(repair["asked_at"]) >= 86400:
+        repair = None
+    lookup = re.fullmatch(r"(?:is (.+?) on|(.+?) is on) the staff list[?.!]?", text, re.I)
+    if lookup and (lookup[1] or lookup[2]).casefold() != "who":
+        return await _staff_lookup(lookup[1] or lookup[2])
+    entries = hr.recipient_entries(text)
+    _, unknown = await run_in_threadpool(hr.resolve_recipients, entries)
+    recipient_reply = bool(entries and not unknown and (
+        repair or (pending.get("awaiting_recipient") is not None
+                   and logic.seconds_since(pending["awaiting_recipient"]) < 86400)
+    ))
+    if repair and recipient_reply:
+        if len(entries) == 1:
+            entries = list(repair["entries"])
+            entries[repair["index"]] = text
+        return await send_menu_to_one(repair["day"], ", ".join(entries), phone)
     if not recipient_reply and await run_in_threadpool(logic.is_simple_staff_reply, phone, text):
         return None
 
@@ -380,9 +437,12 @@ async def _handle_conversational_hr(text, phone):
         action, args = pending["request"]
         args = {**args, "day": date_reply}
     else:
-        direct = re.fullmatch(r"(?:send|forward)(?: the menu)?(?: only)? to (\+?\d[\d ()-]+)", text, re.I)
-        if direct:
-            action, args = "send_one", {"recipient": direct[1]}
+        direct = re.fullmatch(r"(?:send|forward|share)(?: (?:the )?menu)?(?: only)? (?:to|with) (?:only )?(.+)", text, re.I)
+        if direct and _restricted_audience(text) and any(
+            re.fullmatch(r"\+?\d[\d ().-]*", entry) or hr.find_recipient(entry)
+            for entry in hr.recipient_entries(direct[1])
+        ):
+            action, args = "send_one", {"recipient": re.sub(r"\s+only$", "", direct[1], flags=re.I)}
         else:
             action, args = await run_in_threadpool(hr.interpret, phone, text)
     if action == "send_one_info" or (_restricted_audience(text) and action in {None, "send_menu", "order"}):
@@ -412,6 +472,8 @@ async def _handle_conversational_hr(text, phone):
         return await run_in_threadpool(
             logic.save_hr_menu, phone, args.get("menu_text"), args.get("date_hint"), True
         )
+    if action == "staff_lookup":
+        return await _staff_lookup(args["name"])
     if action == "list_staff":
         return await run_in_threadpool(logic.staff_command, "Staff")
     if action == "add_staff":
@@ -441,7 +503,7 @@ async def _handle_conversational_hr(text, phone):
     if action == "closing_time":
         return await run_in_threadpool(staff.answer, phone, day, "closing_time")
     if action == "send_one":
-        return await send_menu_to_one(day, args["recipient"])
+        return await send_menu_to_one(day, args["recipient"], phone)
     if action == "send_menu":
         return await _send_hr_menu(day, phone, True)
     if action == "summary":
