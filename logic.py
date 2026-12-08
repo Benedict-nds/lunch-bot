@@ -1,7 +1,8 @@
+import json
 import os
 import re
 from collections import Counter
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 
 import ai
 import db
@@ -16,6 +17,93 @@ def today():
     return _now().strftime("%Y-%m-%d")
 
 
+WEEKDAYS = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
+DATE_HINT = (
+    r"today|tomorrow|" + "|".join(WEEKDAYS)
+    + r"|\d{4}-\d{2}-\d{2}|\d{1,2}[ /-][a-z]{3,9}(?:[ /-]\d{4})?"
+)
+
+
+def resolve_lunch_date(hint, now, allow_past=False):
+    """Resolve a Ghana lunch date, returning None for missing, invalid or past dates."""
+    hint = re.sub(r"^(?:for|on)\s+", "", (hint or "").strip().lower())
+    current = now.date()
+    if hint in ("today", "tomorrow"):
+        target = current + timedelta(days=int(hint == "tomorrow"))
+    elif hint in WEEKDAYS:
+        target = current + timedelta(days=(WEEKDAYS.index(hint) - current.weekday()) % 7)
+    else:
+        try:
+            target = date.fromisoformat(hint)
+        except ValueError:
+            parts = re.split(r"[- /]+", hint)
+            if len(parts) == 2:
+                parts.append(str(current.year))
+            target = None
+            for fmt in ("%d %b %Y", "%d %B %Y"):
+                try:
+                    target = datetime.strptime(" ".join(parts), fmt).date()
+                    break
+                except ValueError:
+                    continue
+    return target.isoformat() if target and (allow_past or target >= current) else None
+
+
+def split_day(text):
+    """Split a standalone date or an explicit date at the end of a reply."""
+    text = text.strip()
+    match = re.fullmatch(rf"(?:(.*?)\s+(?:for|on)\s+)?({DATE_HINT})[.!]?", text, re.I)
+    return (match[1] or "", match[2]) if match else (text, None)
+
+
+def format_day(day):
+    value = date.fromisoformat(day)
+    return f"{value:%A} {value.day} {value:%b %Y}"
+
+
+def latest_menu_day():
+    days = db.menu_days()
+    return db.get_flag("latest_menu_day") or (days[0] if days else None)
+
+
+def active_days():
+    return [
+        day for day in db.menu_days()
+        if get_close(day) is not None
+        and (not orders_closed(day) or not db.get_flag(f"summary_sent:{day}"))
+    ]
+
+
+def open_days():
+    return [day for day in db.menu_days() if not orders_closed(day)]
+
+
+def resolve_order_day(phone, text):
+    """Return (day, order text, question), retaining an ambiguous order for routing."""
+    key = f"route:{phone}"
+    pending = db.get_flag(key)
+    body, hint = split_day(text)
+    days = db.menu_days()
+    available = open_days()
+    if hint:
+        day = resolve_lunch_date(hint, _now(), allow_past=True)
+        # A named earlier weekday can still refer to a menu open from a prior day.
+        if day not in days and hint.lower() in WEEKDAYS:
+            matches = [d for d in available if date.fromisoformat(d).weekday() == WEEKDAYS.index(hint.lower())]
+            if len(matches) == 1:
+                day = matches[0]
+        if day not in days:
+            return None, "", "There is no menu for that date. Which lunch date did you mean?"
+        db.set_flag(key, "")
+        return day, body or pending or "menu", None
+    if len(available) > 1:
+        db.set_flag(key, text)
+        dates = " or ".join(format_day(day) for day in reversed(available))
+        return None, "", f"Which menu is this for? {dates}."
+    db.set_flag(key, "")
+    return (available[0] if available else latest_menu_day()), text, None
+
+
 # order window: orders close WINDOW_MIN minutes after HR sends the menu to staff 
 WINDOW_MIN = int(os.getenv("ORDER_WINDOW_MIN", "30"))
 REMINDER_BEFORE_MIN = int(os.getenv("REMINDER_BEFORE_MIN", "15"))  # one reminder this long before closing
@@ -28,6 +116,11 @@ def _ts():
 
 def fmt_time(ts):
     return datetime.fromtimestamp(int(ts), timezone.utc).strftime("%H:%M")
+
+
+def format_cutoff(ts):
+    day = datetime.fromtimestamp(int(ts), timezone.utc).date().isoformat()
+    return f"{format_day(day)} at {fmt_time(ts)}"
 
 
 def seconds_since(ts):
@@ -46,7 +139,12 @@ def orders_closed(day=None):
 
 def _close_note(day=None):
     c = get_close(day)
-    return f"\n\nOrders close at {fmt_time(c)}." if c else ""
+    if c is None:
+        return ""
+    cutoff_day = datetime.fromtimestamp(c, timezone.utc).date().isoformat()
+    if (day and day != today()) or cutoff_day != today():
+        return f"\n\nOrders close {format_cutoff(c)}."
+    return f"\n\nOrders close at {fmt_time(c)}."
 
 
 def mark_broadcast(day=None):
@@ -54,22 +152,39 @@ def mark_broadcast(day=None):
     day = day or today()
     if db.get_flag(f"broadcast_done:{day}"):
         return get_close(day), False
-    close = _ts() + WINDOW_MIN * 60
+    now = _ts()
+    close = get_close(day)
+    if close is None:
+        minutes = int(db.get_flag(f"close_minutes:{day}") or WINDOW_MIN)
+        close = now + minutes * 60
+        db.set_flag(f"close_at:{day}", str(close))
+    db.set_flag(f"broadcast_at:{day}", str(now))
     db.set_flag(f"broadcast_done:{day}", "1")
-    db.set_flag(f"close_at:{day}", str(close))
     return close, True
+
+
+def update_cutoff(day, cutoff):
+    db.set_flag(f"close_at:{day}", str(cutoff))
+    db.set_flag(f"close_minutes:{day}", "")
+    db.set_flag(f"summary_sent:{day}", "")
+
 
 
 def extend_orders(minutes, day=None):
     """Reopen / extend orders by `minutes` and let the closing summary be sent again."""
     day = day or today()
     if not db.get_menu(day):
-        return "There is no menu for today yet."
-    minutes = max(1, min(int(minutes), 240))
+        return "There is no menu for that date yet."
+    minutes = int(minutes)
+    if minutes < 1:
+        return "How many minutes should I add? Use at least 1."
     new_close = max(get_close(day) or 0, _ts()) + minutes * 60
-    db.set_flag(f"close_at:{day}", str(new_close))
-    db.set_flag(f"summary_sent:{day}", "")
-    return f"Orders now close at {fmt_time(new_close)}."
+    try:
+        when = format_cutoff(new_close)
+    except (OverflowError, ValueError, OSError):
+        return "I couldn't read that duration. How many minutes should I add?"
+    update_cutoff(day, new_close)
+    return f"Orders for {format_day(day)} now close {when}."
 
 
 MENU_WORDS = {"menu", "view menu", "hi", "hello", "hey", "todays menu", "today's menu", "what's for lunch", "wagwan wi di lunch",
@@ -86,15 +201,113 @@ def format_menu(items):
     return "\n".join(out)
 
 
-def set_menu(raw_text):
+class MenuHasOrders(Exception):
+    pass
+
+
+def set_menu(raw_text, day=None, replace=False):
+    day = day or today()
     items = ai.parse_menu(raw_text)
-    day = today()
-    db.save_menu(day, raw_text, items)
-    if not db.get_flag(f"broadcast_done:{day}"):
-        # Provisional closing time (for staff who text "menu" themselves).
-        # HR's "Send" restarts the clock from the moment staff are messaged.
-        db.set_flag(f"close_at:{day}", str(_ts() + WINDOW_MIN * 60))
-    return items
+    count = db.save_menu(day, raw_text, items, replace=replace)
+    if count:
+        raise MenuHasOrders(count)
+    return day
+
+
+def save_hr_menu(phone, raw, hint, conversational=False):
+    key = f"hr_menu:{phone}"
+    state = json.loads(db.get_flag(key) or "{}")
+    if not raw:
+        raw = state.get("raw")
+    if not raw or not ai.dish_lines(raw):
+        return "Please paste the dishes for this menu."
+    if state.get("replace"):
+        _clear_replacement(phone, state["replace"])
+    day = resolve_lunch_date(hint, _now())
+    if day:
+        return _save_hr_menu(phone, raw, day, conversational=conversational)
+    db.set_flag(key, json.dumps({"raw": raw}))
+    return ("Which day is this menu for? Use today, tomorrow, a weekday, or a date."
+            if not hint else "That date is past or invalid. Which day is this menu for?")
+
+
+def _save_hr_menu(phone, raw, day, replace=False, conversational=False):
+    try:
+        set_menu(raw, day, replace=replace)
+    except MenuHasOrders as exc:
+        db.set_flag(f"confirm_replace:{day}", json.dumps({"phone": phone, "raw": raw}))
+        db.set_flag(f"hr_menu:{phone}", json.dumps({"replace": day}))
+        count = exc.args[0]
+        return (f"This will replace the menu for {format_day(day)} and clear "
+                f"{count} {'order' if count == 1 else 'orders'}. Reply Yes to continue or No to cancel.")
+    db.set_flag(f"hr_menu:{phone}", "")
+    count = len(db.get_menu(day)["items"])
+    saved = f"Menu saved for {format_day(day)} ({count} dishes)."
+    if conversational:
+        db.set_flag(f"hr_state:{phone}", json.dumps({"day": day, "awaiting": "cutoff"}))
+        return (f"{saved} When should orders close? Try 45 minutes, 1 hour, or at 10:45. "
+                f"Reply Send to use {WINDOW_MIN} minutes.")
+    return f"{saved} Reply Send to message staff and start the {WINDOW_MIN}-minute order window."
+
+
+def handle_hr_menu(phone, text, conversational=False):
+    """Handle date and replacement follow-ups for a specific HR sender."""
+    key = f"hr_menu:{phone}"
+    state = json.loads(db.get_flag(key) or "{}")
+    head, _, rest = text.strip().partition("\n")
+    match = re.fullmatch(r"menu(?:\s+(?:(?:for|on)\s+)?([^:]+?))?\s*(?::(.*))?", head, re.I)
+    if match and (":" in head or rest):
+        hint, first_dish = match.groups()
+        raw = "\n".join(part for part in (first_dish or "", rest) if part).strip()
+        if not raw:
+            return "Paste the dishes after Menu:"
+        return save_hr_menu(phone, raw, hint, conversational)
+    if "raw" in state:
+        if text.strip().lower() == "no":
+            db.set_flag(key, "")
+            return "Menu setup cancelled."
+        _, hint = split_day(text)
+        if not hint:
+            hint = re.sub(
+                r"^(?:(?:it(?:'s| is)\s+)?(?:for|on)|use|make it|go with)\s+",
+                "", text.strip(), flags=re.I,
+            ).rstrip(".!?")
+        day = resolve_lunch_date(hint, _now())
+        if day:
+            return _save_hr_menu(phone, state["raw"], day, conversational=conversational)
+        if not conversational:
+            return "Which day is this menu for? Use today, tomorrow, a weekday, or a future date."
+    if "replace" in state:
+        day = state["replace"]
+        answer = text.strip().lower()
+        if answer == "no":
+            _clear_replacement(phone, day)
+            db.set_flag(key, "")
+            return "Menu replacement cancelled."
+        if answer == "yes":
+            pending = json.loads(db.get_flag(f"confirm_replace:{day}") or "{}")
+            if pending.get("phone") != phone:
+                db.set_flag(key, "")
+                return "That replacement request expired. Please send the menu again."
+            if day < today():
+                _clear_replacement(phone, day)
+                db.set_flag(key, "")
+                return "That lunch date has passed. Please send the menu with a new date."
+            return _save_hr_menu(phone, pending["raw"], day, replace=True, conversational=conversational)
+    return None
+
+
+def _clear_replacement(phone, day):
+    key = f"confirm_replace:{day}"
+    if json.loads(db.get_flag(key) or "{}").get("phone") == phone:
+        db.set_flag(key, "")
+
+
+def hr_day_command(text):
+    return re.fullmatch(
+        rf"(send|summary|extend\s+\d+)(?:\s+(?:(?:for|on)\s+)?({DATE_HINT}))?",
+        text, re.I,
+    )
 
 
 def _missing(item, choices):
@@ -167,13 +380,40 @@ def _match_choice(item, text):
     return None
 
 
-def handle_staff_reply(phone, name, text):
-    day = today()
-    menu = db.get_menu(day)
+def is_simple_staff_reply(phone, text):
+    body, hint = split_day(text)
+    lower = body.casefold()
+    if lower in MENU_WORDS or lower in SKIP_WORDS or lower.isdigit():
+        return True
+    days = [resolve_lunch_date(hint, _now(), allow_past=True)] if hint else open_days()
+    for day in days:
+        menu = db.get_menu(day)
+        if not menu:
+            continue
+        by_id = {item["id"]: item for item in menu["items"]}
+        if any(item["name"].casefold() == lower for item in menu["items"]):
+            return True
+        order = db.get_order(day, phone)
+        if order and order["status"] == "pending":
+            missing = _first_missing(order["lines"], by_id)
+            if missing and _match_choice(missing[1], body):
+                return True
+    return False
+
+
+def handle_staff_reply(phone, name, text, day=None, parse_order=None):
+    if day is None:
+        day, text, question = resolve_order_day(phone, text)
+        if question:
+            return question
+    dated = day and (day != today() or len(open_days()) > 1)
+    date_phrase = f" for {format_day(day)}" if dated else ""
+    menu_title = f"Menu{date_phrase}" if dated else "Today's menu"
+    menu = db.get_menu(day) if day else None
     if not menu:
-        return "No menu has been posted yet today. Please check back soon."
+        return "No menu has been posted yet. Please check back soon."
     if orders_closed(day):
-        return f"Sorry, orders closed at {fmt_time(get_close(day))}. Please speak to HR."
+        return f"Orders{date_phrase} closed {format_cutoff(get_close(day))}. Please speak to HR."
 
     items = menu["items"]
     by_id = {i["id"]: i for i in items}
@@ -184,13 +424,16 @@ def handle_staff_reply(phone, name, text):
     # Cheap fast paths so simple replies never need an AI call.
     if t.lower() in MENU_WORDS:
         popular = popular_picks(day, by_id)
-        return ("Today's menu:\n" + format_menu(items)
+        return (f"{menu_title}:\n" + format_menu(items)
                 + "\n\nReply with a number or the dish name. Reply NONE if you're not eating."
                 + _close_note(day) + ("\n" + popular if popular else ""))
     if t.lower() in SKIP_WORDS:
         db.save_order(day, phone, name, [], "", "skipped")
-        return "Noted, no lunch for you today."
-    if t.isdigit() and int(t) in by_id:
+        return f"Noted, no lunch{date_phrase or ' today'}."
+    if t.lower() == "cancel":
+        db.delete_order(day, phone)
+        return f"Your order{date_phrase} has been cancelled."
+    if t.isdecimal() and len(t) <= len(str(len(items))) and int(t) in by_id:
         parsed = {"intent": "order", "notes": "",
                   "lines": [{"item_id": int(t), "choices": {}, "custom": ""}]}
     elif existing and existing["status"] == "pending":
@@ -204,40 +447,75 @@ def handle_staff_reply(phone, name, text):
                 parsed = {"intent": "order", "lines": lines, "notes": existing["notes"]}
 
     if parsed is None:
-        parsed = ai.parse_order(items, existing, t)
+        matches = [item for item in items if item["name"].casefold() == t.casefold()]
+        if len(matches) == 1:
+            parsed = {"intent": "order", "lines": [{"item_id": matches[0]["id"], "choices": {}}]}
+    if parsed is None:
+        try:
+            parser = ai.parse_order if parse_order is None else parse_order
+            parsed = parser(items, existing, t)
+        except Exception as exc:
+            print("ORDER PARSE ERROR", type(exc).__name__)
+            parsed = {}
+    if not isinstance(parsed, dict):
+        parsed = {}
 
     intent = parsed.get("intent")
     if intent == "cancel":
         db.delete_order(day, phone)
-        return "Your order has been cancelled."
+        return f"Your order{date_phrase} has been cancelled."
     if intent == "menu":
         popular = popular_picks(day, by_id)
-        return ("Today's menu:\n" + format_menu(items) + "\n\nReply with a number or the dish name."
+        return (f"{menu_title}:\n" + format_menu(items) + "\n\nReply with a number or the dish name."
                 + _close_note(day) + ("\n" + popular if popular else ""))
 
     not_on_menu = parsed.get("not_on_menu") or []
+    if not isinstance(not_on_menu, list) or not all(isinstance(part, str) for part in not_on_menu):
+        return "I couldn't read that order. Please reply with a menu number."
     if not_on_menu:
         return ("Sorry, " + ", ".join(not_on_menu) + " isn't on today's menu.\n\n"
                 + format_menu(items) + "\n\nWhat would you like instead?")
 
     lines = []
-    for ln in parsed.get("lines") or []:
-        if ln.get("item_id") in by_id or (ln.get("custom") or "").strip():
+    candidate_lines = parsed.get("lines") or []
+    if not isinstance(candidate_lines, list):
+        candidate_lines = []
+    for ln in candidate_lines:
+        if not isinstance(ln, dict):
+            lines = []
+            break
+        item_id = ln.get("item_id")
+        custom = ln.get("custom")
+        if type(item_id) is int and item_id in by_id:
+            item = by_id[item_id]
+            options = {opt["label"]: opt["choices"] for opt in item.get("options", [])}
+            choices = ln.get("choices", {})
+            if isinstance(choices, dict) and all(
+                choice in options.get(label, []) for label, choice in choices.items()
+            ):
+                lines.append(ln)
+                continue
+        elif item_id is None and isinstance(custom, str) and custom.strip():
             lines.append(ln)
+            continue
+        lines = []
+        break
     if intent != "order" or not lines:
-        return "Sorry, I didn't catch that. Today's menu:\n" + format_menu(items) + "\n\nReply with a number."
+        return f"Sorry, I didn't catch that. {menu_title}:\n" + format_menu(items) + "\n\nReply with a number."
 
     notes = parsed.get("notes") or ""
+    if not isinstance(notes, str):
+        return "I couldn't read that order. Please reply with a menu number."
     fm = _first_missing(lines, by_id)
     if fm:
         _, item, missing = fm
         q = _question(item, missing)
         db.save_order(day, phone, name, lines, notes, "pending", q)
-        return q
+        return f"{format_day(day)} — {q}" if dated else q
 
     db.save_order(day, phone, name, lines, notes, "complete")
     what = "; ".join(_line_label(l, by_id) for l in lines)
-    msg = f"Order saved: {what}"
+    msg = f"Order saved{date_phrase}: {what}"
     if notes:
         msg += f" ({notes})"
     if any(_is_custom(l, by_id) for l in lines):
@@ -262,7 +540,7 @@ def build_summary(day=None):
             (custom if _is_custom(ln, by_id) else standard)[_line_label(ln, by_id)] += 1
     meals = sum(standard.values()) + sum(custom.values())
 
-    title = datetime.strptime(day, "%Y-%m-%d").strftime("%a %d %b")
+    title = format_day(day)
     people = f"{len(done)} person" if len(done) == 1 else f"{len(done)} people"
     lines = [f"Lunch orders – {title}: {people}, {meals} meal(s)", ""]
     for label, n in sorted(standard.items(), key=lambda x: -x[1]):
