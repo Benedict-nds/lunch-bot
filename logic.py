@@ -215,6 +215,14 @@ def greeting(text, admin=False):
 MENU_WORDS = {"menu", "view menu", "hi", "hello", "hey", "todays menu", "today's menu", "what's for lunch", "wagwan wi di lunch",
               "what we dey chop", "wey chow dey"}
 SKIP_WORDS = {"none", "not eating", "skip", "no lunch", "ano dey chop", "no lie", "echill chale"}
+CUSTOM_ORDER_HELP = ("You can mix items from the menu. Send the items you want in one message, "
+                     "using + or ‘and’ between them. HR will confirm your mix with the kitchen.")
+
+
+def asks_about_custom_orders(text):
+    return text.casefold().strip().rstrip(".!?") in {
+        "custom order", "custom orders", "how do i place a custom order", "can i mix and match",
+    }
 
 
 def format_menu(items):
@@ -423,18 +431,52 @@ def _match_choice(item, text):
     return None
 
 
-def is_simple_staff_reply(phone, text):
+def _custom_mix(items, text):
+    """Recognize a literal list of current menu components from different dishes."""
+    parts = re.split(r"\s*(?:[+,&]|\b(?:and|with)\b)\s*", text.strip().rstrip(".!"), flags=re.I)
+    keys = [" ".join(part.casefold().split()) for part in parts]
+    if len(keys) < 2 or not all(keys) or len(set(keys)) != len(keys):
+        return None
+
+    available = {}
+    standalone = set()
+    requested = set(keys)
+    for item in items:
+        name = re.sub(r"^option\s+\d+\s*:\s*", "", item["name"], flags=re.I)
+        standalone.add(" ".join(name.casefold().split()))
+        components = [
+            *name.split("+"), *(item.get("includes") or []),
+            *(choice for option in item.get("options") or [] for choice in option["choices"]),
+        ]
+        by_key = {" ".join(part.casefold().split()): part.strip() for part in components}
+        if requested <= by_key.keys():
+            # A single dish already offers these parts. Use the regular order parser.
+            return None
+        available.update(by_key)
+
+    if requested <= available.keys() and not requested <= standalone:
+        return " + ".join(available[key] for key in keys)
+    return None
+
+
+def is_simple_staff_reply(phone, text, day=None):
     body, hint = split_day(text)
     lower = body.casefold()
-    if lower in MENU_WORDS or lower in SKIP_WORDS or lower.isdigit():
+    if lower in MENU_WORDS or lower in SKIP_WORDS or lower.isdigit() or asks_about_custom_orders(body):
         return True
-    days = [resolve_lunch_date(hint, _now(), allow_past=True)] if hint else open_days()
+    if hint and day is None:
+        day = resolve_lunch_date(hint, _now(), allow_past=True)
+        if not day:
+            return False
+    days = [day] if day else open_days()
     for day in days:
         menu = db.get_menu(day)
         if not menu:
             continue
         by_id = {item["id"]: item for item in menu["items"]}
         if any(item["name"].casefold() == lower for item in menu["items"]):
+            return True
+        if _custom_mix(menu["items"], body):
             return True
         order = db.get_order(day, phone)
         if order and order["status"] == "pending":
@@ -445,6 +487,9 @@ def is_simple_staff_reply(phone, text):
 
 
 def handle_staff_reply(phone, name, text, day=None, parse_order=None):
+    body, _ = split_day(text)
+    if asks_about_custom_orders(body):
+        return CUSTOM_ORDER_HELP
     if day is None:
         day, text, question = resolve_order_day(phone, text)
         if question:
@@ -495,6 +540,8 @@ def handle_staff_reply(phone, name, text, day=None, parse_order=None):
         matches = [item for item in items if item["name"].casefold() == t.casefold()]
         if len(matches) == 1:
             parsed = {"intent": "order", "lines": [{"item_id": matches[0]["id"], "choices": {}}]}
+    if parsed is None and (mix := _custom_mix(items, t)):
+        parsed = {"intent": "order", "lines": [{"item_id": None, "custom": mix}]}
     if parsed is None:
         try:
             parser = ai.parse_order if parse_order is None else parse_order

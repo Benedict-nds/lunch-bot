@@ -339,6 +339,59 @@ class LunchDateTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("You chose Yam and spicy fish", await message(staff_phone, "What did I choose?"))
             self.assertIn("10:45", await message(staff_phone, "When do orders close?"))
 
+    async def test_whatsapp_custom_mix_and_help_work_without_ai(self):
+        self.now = datetime(2026, 12, 15, 16, 6, tzinfo=timezone.utc)
+        day = "2026-12-16"
+        names = [
+            "Option 1: ga kenkey + sautéed veggies + green pepper + shito + fried fish",
+            "Option 2: waakye + stew + gari + spaghetti + salad + shito + grilled chicken",
+            "Option 3: waakye + stew + gari + spaghetti + salad + shito + fried fish",
+            "Option 4: gari foto + steamed veggies + scrambled eggs",
+        ]
+        db.save_menu(day, "\n".join(names), [
+            {"id": i, "name": name, "options": []} for i, name in enumerate(names, 1)
+        ])
+        logic.update_cutoff(day, int(self.now.replace(hour=18, minute=59).timestamp()))
+        phone = "233242222222"
+        order = "Waakye and steamed veggies + scrambled eggs"
+        mix = "waakye + steamed veggies + scrambled eggs"
+
+        async def message(text):
+            payload = {"entry": [{"changes": [{"value": {"messages": [{
+                "id": f"custom-{self.main.CONVERSATIONAL}-{text}", "from": phone,
+                "type": "text", "text": {"body": text},
+            }]}}]}]}
+            request = SimpleNamespace(body=AsyncMock(return_value=json.dumps(payload).encode()), headers={})
+            self.assertEqual(await self.main.receive(request, secret=None), {"status": "ok"})
+            return self.messages.await_args.args[1]
+
+        with patch.object(self.main, "WEBHOOK_SECRET", ""), patch.object(self.main, "APP_SECRET", ""), \
+             patch.object(ai, "interpret_staff", return_value={"action": "other"}) as interpret, \
+             patch.object(ai, "parse_order", side_effect=TimeoutError) as parse:
+            for conversational in (True, False):
+                self.main.CONVERSATIONAL = conversational
+                db.delete_order(day, phone)
+                self.assertIn("waakye", await message("view menu"))
+                reply = await message(order)
+                self.assertIn(f"Order saved for Wednesday 16 Dec 2026: {mix}", reply)
+                self.assertIn("HR will confirm it with the kitchen", reply)
+                saved = db.get_order(day, phone)
+                self.assertEqual(saved["status"], "complete")
+                self.assertEqual(saved["lines"], [{"item_id": None, "custom": mix}])
+                self.assertIn(mix, logic.build_summary(day))
+                self.assertIn("You can mix items from the menu", await message("Custom orders"))
+                self.assertEqual(db.get_order(day, phone), saved)
+            interpret.assert_not_called()
+            parse.assert_not_called()
+
+            self.main.CONVERSATIONAL = True
+            await message("Waakye + lobster")
+            self.assertEqual(db.get_order(day, phone), saved)
+
+            self.now = self.now.replace(hour=18, minute=59)
+            self.assertIn("closed", await message(f"{order} for tomorrow"))
+            self.assertEqual(db.get_order(day, phone), saved)
+
 
     async def test_greeting_and_single_recipient_conversation(self):
         self.main.CONVERSATIONAL = True

@@ -142,6 +142,8 @@ def _reply(phone, name, text):
     if greeting:
         return greeting
     body, hint = logic.split_day(text)
+    if logic.asks_about_custom_orders(body):
+        return logic.CUSTOM_ORDER_HELP
     if not hint and db.get_flag(f"route:{phone}"):
         hint = logic.date_answer(text)
     day = None
@@ -155,7 +157,7 @@ def _reply(phone, name, text):
     if action is None:
         if body.lower() in logic.MENU_WORDS:
             action = "show_menu"
-        elif not logic.is_simple_staff_reply(phone, body) and body.lower() != "cancel":
+        elif not logic.is_simple_staff_reply(phone, body, day=day) and body.lower() != "cancel":
             result = model_call(
                 phone, body, lambda message: ai.interpret_staff(message, context(phone)), valid_action
             )
